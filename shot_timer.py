@@ -53,11 +53,20 @@ if IS_WIN:
 
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
+    gdi32 = ctypes.windll.gdi32
 
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 CONFIG_PATH = os.path.join(APP_DIR, "shot_timer_config.json")
 DEBUG_LOG_PATH = os.path.join(APP_DIR, "shot_timer_debug.log")
 DEBUG_LOG = os.environ.get("SHOT_TIMER_DEBUG", "").strip() not in ("", "0", "false", "False")
+
+# Shared game window for overlay + optional meter pixel sampling (updated by Panel.track).
+# Never used for process-memory reads — hwnd/rect only for screen capture.
+GAME_TARGET = {"hwnd": None, "rect": None, "exe": ""}
+
+# Cue source: open-loop timer (default), on-screen meter pixels, or whichever fires first.
+CUE_MODES = ("timer", "meter", "both")
+CUE_MODE_LABELS = [("timer", "Timer"), ("meter", "Meter"), ("both", "Both")]
 
 
 def debug_log(msg):
@@ -69,6 +78,18 @@ def debug_log(msg):
             f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
     except OSError:
         pass
+
+
+def set_game_target(game):
+    """Publish the attached game window for the timer thread (screen capture only)."""
+    if game:
+        GAME_TARGET["hwnd"] = int(game["hwnd"])
+        GAME_TARGET["rect"] = tuple(game["rect"])
+        GAME_TARGET["exe"] = game.get("exe") or ""
+    else:
+        GAME_TARGET["hwnd"] = None
+        GAME_TARGET["rect"] = None
+        GAME_TARGET["exe"] = ""
 
 # --------------------------------------------------------------------------- palette
 WARN = "#FFB547"
@@ -109,6 +130,8 @@ DEFAULT_CONFIG = {
     "auto_release": False,     # opt-in: ViGEm pad + keyboard release at cue (practice only)
     "xbox_macro": False,       # standalone Xbox Macro path (same feeder backend)
     "keyboard_shoot": "X",     # keyboard KEYUP fallback when Auto-Release / macro fires
+    "cue_mode": "timer",       # timer | meter | both — meter uses on-screen pixels only (no game memory)
+    "adaptive_learn": False,   # nudge release from HUD early/late (+ meter vs timer when Both)
     "theme": {},               # look of the panel and meter, see DEFAULT_THEME
 }
 
@@ -142,6 +165,9 @@ def load_config():
     cfg["xbox_macro"] = bool(cfg.get("xbox_macro", False))
     key = str(cfg.get("keyboard_shoot", "X")).upper()
     cfg["keyboard_shoot"] = key if key in KEYBOARD_SHOOT_KEYS else "X"
+    mode = str(cfg.get("cue_mode", "timer")).lower().strip()
+    cfg["cue_mode"] = mode if mode in CUE_MODES else "timer"
+    cfg["adaptive_learn"] = bool(cfg.get("adaptive_learn", False))
     return cfg
 
 
@@ -626,6 +652,182 @@ def play_click():
         winsound.PlaySound(CLICK, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
 
 
+# --------------------------------------------------------------------------- meter pixel cue (screen capture only — no game memory)
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+
+def _is_timing_green(b, g, r):
+    """Heuristic for 2K-style timing-window greens in a BGR pixel."""
+    return g >= 90 and g >= r + 20 and g >= b + 20 and g - max(r, b) >= 15
+
+
+def capture_client_bgr(hwnd):
+    """Return (width, height, BGR bytes) of a window client area via PrintWindow, or None."""
+    if not IS_WIN or not hwnd:
+        return None
+    try:
+        left, top, width, height = _rect(hwnd)
+    except Exception:
+        return None
+    if width < 80 or height < 80:
+        return None
+    hdc = user32.GetDC(hwnd)
+    if not hdc:
+        return None
+    mem = gdi32.CreateCompatibleDC(hdc)
+    bmp = gdi32.CreateCompatibleBitmap(hdc, width, height)
+    old = gdi32.SelectObject(mem, bmp)
+    ok = user32.PrintWindow(hwnd, mem, 2)  # PW_RENDERFULLCONTENT
+    if not ok:
+        ok = user32.PrintWindow(hwnd, mem, 0)
+    pixels = None
+    if ok:
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = width
+        bmi.bmiHeader.biHeight = -height  # top-down
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 24
+        bmi.bmiHeader.biCompression = 0
+        stride = ((width * 3 + 3) & ~3)
+        buf = (ctypes.c_char * (stride * height))()
+        if gdi32.GetDIBits(mem, bmp, 0, height, buf, ctypes.byref(bmi), 0):
+            # Tight BGR rows (drop stride padding) for simpler sampling.
+            raw = buf.raw
+            if stride == width * 3:
+                pixels = raw
+            else:
+                rows = [raw[i * stride:i * stride + width * 3] for i in range(height)]
+                pixels = b"".join(rows)
+    gdi32.SelectObject(mem, old)
+    gdi32.DeleteObject(bmp)
+    gdi32.DeleteDC(mem)
+    user32.ReleaseDC(hwnd, hdc)
+    if not pixels:
+        return None
+    return width, height, pixels
+
+
+def sample_green_ratio(hwnd, rect=None):
+    """Fraction of timing-green pixels in a center ROI of the game window. Screen pixels only."""
+    cap = capture_client_bgr(hwnd)
+    if not cap:
+        return 0.0, "capture failed"
+    width, height, data = cap
+    # Center-ish ROI where shot meters usually sit (fractions of client area).
+    x0 = int(width * 0.30)
+    x1 = int(width * 0.70)
+    y0 = int(height * 0.35)
+    y1 = int(height * 0.75)
+    step = 3  # subsample for speed
+    total = green = 0
+    row = width * 3
+    for y in range(y0, y1, step):
+        off = y * row
+        for x in range(x0, x1, step):
+            i = off + x * 3
+            if i + 2 >= len(data):
+                continue
+            b, g, r = data[i] & 0xFF, data[i + 1] & 0xFF, data[i + 2] & 0xFF
+            total += 1
+            if _is_timing_green(b, g, r):
+                green += 1
+    if total <= 0:
+        return 0.0, "empty ROI"
+    return green / total, ""
+
+
+class MeterCue:
+    """Optional on-screen meter watch (pixels only). Not OCR yet; no process memory."""
+
+    def __init__(self):
+        self.baseline = -1.0
+        self.hits = 0
+        self.detail = "meter idle"
+        self.last_sample = 0.0
+
+    def reset(self):
+        self.baseline = -1.0
+        self.hits = 0
+        self.detail = "meter armed"
+        self.last_sample = 0.0
+
+    def poll(self, now):
+        """Return True when timing-green rises vs baseline for two samples (~green window)."""
+        hwnd = GAME_TARGET.get("hwnd")
+        if not hwnd:
+            self.detail = "no game window"
+            return False
+        if now - self.last_sample < 1 / 45:
+            return False
+        self.last_sample = now
+        ratio, err = sample_green_ratio(hwnd)
+        if err:
+            self.detail = err
+            return False
+        if self.baseline < 0:
+            self.baseline = ratio
+            self.detail = f"baseline {ratio:.3f}"
+            return False
+        thresh = max(self.baseline + 0.012, 0.010)
+        if ratio >= thresh:
+            self.hits += 1
+        else:
+            self.hits = max(0, self.hits - 1)
+        self.detail = f"green={ratio:.3f} base={self.baseline:.3f} hits={self.hits}"
+        return self.hits >= 2
+
+
+class AdaptiveLearner:
+    """Nudge base release from HUD early/late (and meter-vs-timer). Optional; no game memory."""
+
+    def __init__(self):
+        self.note = ""
+        self.shots = 0
+
+    def observe(self, settings, cfg, actual_s, source="hud"):
+        """actual_s = hold duration when shoot cleared. Positive (actual-target) = late."""
+        if not getattr(settings, "adaptive_learn", False):
+            return False
+        target = settings.target_s
+        err = actual_s - target
+        # Ignore near-perfect auto cues (±8 ms) — nothing useful to learn.
+        if abs(err) < 0.008:
+            self.note = f"learn: on time ({err * 1000:+.0f} ms, {source})"
+            return False
+        # Late → shorten timer; early → lengthen. Cap per-shot nudge.
+        step = max(-0.020, min(0.020, -err * 0.40))
+        if abs(step) < 0.001:
+            return False
+        old = settings.release
+        settings.release = round(min(2.0, max(0.05, settings.release + step)), 3)
+        settings.archetype = "custom"
+        cfg["release"] = settings.release
+        cfg["archetype"] = "custom"
+        settings.sync_target()
+        self.shots += 1
+        self.note = (
+            f"learn #{self.shots}: {old:.3f}→{settings.release:.3f}s "
+            f"({err * 1000:+.0f} ms {source})"
+        )
+        debug_log(self.note)
+        return True
+
+
+METER_CUE = MeterCue()
+LEARNER = AdaptiveLearner()
+
+
 # --------------------------------------------------------------------------- timing thread
 class Settings:
     def __init__(self, cfg):
@@ -641,6 +843,8 @@ class Settings:
         self.auto_release = cfg.get("auto_release", False)
         self.xbox_macro = cfg.get("xbox_macro", False)
         self.keyboard_shoot = cfg.get("keyboard_shoot", "X")
+        self.cue_mode = cfg.get("cue_mode", "timer")
+        self.adaptive_learn = bool(cfg.get("adaptive_learn", False))
         self.sync_target()
         self.sync_feeder()
 
@@ -651,6 +855,12 @@ class Settings:
     def wants_auto(self):
         """True when either full-panel Auto-Release or Xbox Macro should fire at cue."""
         return bool(self.auto_release or self.xbox_macro)
+
+    def uses_meter_cue(self):
+        return self.cue_mode in ("meter", "both")
+
+    def uses_timer_cue(self):
+        return self.cue_mode in ("timer", "both")
 
     def sync_feeder(self):
         FEEDER.set_wanted(self.wants_auto())
@@ -663,12 +873,36 @@ class Timer(threading.Thread):
         super().__init__(daemon=True)
         self.s, self.events, self.running = s, queue.Queue(), True
 
+    def _fire_cue(self, t0, now, source):
+        """Shared cue path for timer / meter. Returns (fired, auto_done)."""
+        if self.s.sound:
+            play_click()
+        auto_done = False
+        if self.s.wants_auto():
+            FEEDER.force_release_shoot()
+            FEEDER.tick(self.s.button)
+            send_key_up(KEYBOARD_SHOOT_KEYS.get(self.s.keyboard_shoot, 0))
+            auto_done = True
+            elapsed_ms = (now - t0) * 1000
+            st, detail, active, hh = FEEDER.snapshot()
+            debug_log(
+                f"CUE {source} elapsed={elapsed_ms:.1f}ms button={self.s.button} "
+                f"mode={self.s.cue_mode} suppress=1 feeder={st}/{detail!r} "
+                f"active={active} hidhide={hh}"
+            )
+            self.events.put(("cue", now))
+            self.events.put(("release", (now - t0, source)))
+        else:
+            self.events.put(("cue", now))
+        return True, auto_done
+
     def run(self):
         if IS_WIN:
             ctypes.windll.winmm.timeBeginPeriod(1)
         held = fired = shown = auto_done = False
         t0, last_pad, home, end = 0.0, "init", False, False
         last_feeder_status = None
+        cue_source = "timer"
         try:
             while self.running:
                 if IS_WIN:
@@ -704,51 +938,57 @@ class Timer(threading.Thread):
                 # held past hold_ms, so quick taps (steals, passes) never trigger the meter.
                 if down and not held:
                     held, t0, fired, shown, auto_done = True, now, False, False, False
+                    cue_source = "timer"
                     FEEDER.clear_suppress()
-                    if self.s.wants_auto():
+                    METER_CUE.reset()
+                    if self.s.wants_auto() or self.s.uses_meter_cue():
                         debug_log._force = True
                         st, detail, active, hh = FEEDER.snapshot()
                         debug_log(
                             f"HOLD start button={self.s.button} target={self.s.target_s:.3f}s "
-                            f"hold_ms={self.s.hold_ms} feeder={st}/{detail!r} active={active} hidhide={hh}"
+                            f"mode={self.s.cue_mode} hold_ms={self.s.hold_ms} "
+                            f"feeder={st}/{detail!r} active={active} hidhide={hh}"
                         )
                 elif held and down:
                     # Meter tap-filter: wait hold_ms before showing HUD (steals/passes).
                     if not shown and self.s.enabled and now - t0 >= self.s.hold_ms / 1000:
                         shown = True
                         self.events.put(("press", t0))
-                    # Cue / auto-release at target time. Must NOT require `shown` — otherwise
-                    # target < hold_ms (e.g. 0.100s with 120ms tap filter) never fires on time.
-                    due = now - t0 >= self.s.target_s - self.s.offset_ms / 1000
-                    if not fired and due and (shown or self.s.wants_auto()):
+                    # Optional pixel meter watch (no game memory).
+                    meter_hit = False
+                    if not fired and self.s.uses_meter_cue():
+                        meter_hit = METER_CUE.poll(now)
+                    # Open-loop timer cue.
+                    timer_due = False
+                    if self.s.uses_timer_cue():
+                        timer_due = now - t0 >= self.s.target_s - self.s.offset_ms / 1000
+                    # Fire when selected source(s) say so. Auto path need not wait for HUD shown.
+                    should = False
+                    if not fired:
+                        if self.s.cue_mode == "timer" and timer_due and (shown or self.s.wants_auto()):
+                            should, cue_source = True, "timer"
+                        elif self.s.cue_mode == "meter" and meter_hit and (shown or self.s.wants_auto()):
+                            should, cue_source = True, "meter"
+                        elif self.s.cue_mode == "both" and (shown or self.s.wants_auto()):
+                            if meter_hit:
+                                should, cue_source = True, "meter"
+                            elif timer_due:
+                                should, cue_source = True, "timer"
+                    if should:
                         if not shown:
                             shown = True
                             self.events.put(("press", t0))
-                        fired = True
-                        if self.s.sound:
-                            play_click()
-                        if self.s.wants_auto():
-                            FEEDER.force_release_shoot()
-                            FEEDER.tick(self.s.button)  # push suppressed report immediately
-                            send_key_up(KEYBOARD_SHOOT_KEYS.get(self.s.keyboard_shoot, 0))
-                            auto_done = True
-                            elapsed_ms = (now - t0) * 1000
-                            st, detail, active, hh = FEEDER.snapshot()
-                            debug_log(
-                                f"CUE auto-release elapsed={elapsed_ms:.1f}ms button={self.s.button} "
-                                f"suppress=1 feeder={st}/{detail!r} active={active} hidhide={hh}"
-                            )
-                            self.events.put(("cue", now))
-                            self.events.put(("release", now - t0))
-                        else:
-                            self.events.put(("cue", now))
+                        fired, auto_done = self._fire_cue(t0, now, cue_source)
                 elif held and not down:
-                    if self.s.wants_auto() and held:
-                        debug_log(f"HOLD end elapsed={(now - t0)*1000:.1f}ms fired={fired} auto_done={auto_done}")
+                    if self.s.wants_auto() or self.s.uses_meter_cue():
+                        debug_log(
+                            f"HOLD end elapsed={(now - t0)*1000:.1f}ms fired={fired} "
+                            f"auto_done={auto_done} meter={METER_CUE.detail}"
+                        )
                     held = False
                     FEEDER.clear_suppress()
                     if shown and not auto_done:
-                        self.events.put(("release", now - t0))
+                        self.events.put(("release", (now - t0, "manual")))
                     auto_done = False
                 time.sleep(0.001)
         finally:
@@ -1202,6 +1442,38 @@ class Panel(QWidget):
         self.on_btn.setToolTip("END turns the overlay on / off without opening this panel")
         tg2.addWidget(self.on_btn, 1)
         v.addLayout(tg2)
+
+        v.addWidget(QLabel("CUE SOURCE", objectName="cap"))
+        src = QHBoxLayout()
+        src.setSpacing(6)
+        self.cue_group = QButtonGroup(self)
+        for key, label in CUE_MODE_LABELS:
+            b = QPushButton(label, objectName="pill", checkable=True)
+            b.setChecked(s.cue_mode == key)
+            self.cue_group.addButton(b)
+            b.setProperty("cue_mode", key)
+            tip = {
+                "timer": "Open-loop: fire at your release time (default).",
+                "meter": "Watch on-screen meter green via screen pixels (no game memory).",
+                "both": "Fire on meter green or timer — whichever first (backup path).",
+            }[key]
+            b.setToolTip(tip)
+            src.addWidget(b, 1)
+        self.cue_group.buttonClicked.connect(self.pick_cue_mode)
+        v.addLayout(src)
+        learn_row = QHBoxLayout()
+        self.learn_btn = QPushButton("Adaptive Learn", objectName="pill", checkable=True)
+        self.learn_btn.setChecked(s.adaptive_learn)
+        self.learn_btn.setToolTip(
+            "Optional: nudge release from HUD early/late feedback (and meter vs timer). "
+            "Does not read game memory."
+        )
+        self.learn_btn.toggled.connect(lambda on: self.set_attr("adaptive_learn", on))
+        learn_row.addWidget(self.learn_btn)
+        self.learn_lbl = QLabel(objectName="status")
+        self.learn_lbl.setWordWrap(True)
+        learn_row.addWidget(self.learn_lbl, 1)
+        v.addLayout(learn_row)
         v.addWidget(self._sep())
 
         v.addWidget(QLabel("GAME WINDOW", objectName="cap"))
@@ -1402,6 +1674,12 @@ class Panel(QWidget):
             self.s.sync_feeder()
         save_config(self.cfg)
 
+    def pick_cue_mode(self, button):
+        mode = button.property("cue_mode") or "timer"
+        if mode not in CUE_MODES:
+            mode = "timer"
+        self.set_attr("cue_mode", mode)
+
     def set_animation_speed(self, pct):
         self.set_attr("animation_speed", round(pct / 100.0, 2))
 
@@ -1461,11 +1739,25 @@ class Panel(QWidget):
         else:
             self.pad_lbl.setText(f"{dot(self.t['accent'])} Controller")
 
-    def show_result(self, dur):
-        diff = (dur - self.s.target_s) * 1000
+    def show_result(self, dur, source="hud"):
+        # Target at shot time (before learner nudge) for the early/late label.
+        target = self.s.target_s
+        diff = (dur - target) * 1000
         col = self.t["accent"] if abs(diff) <= 15 else WARN if abs(diff) <= 40 else BAD
-        word = "late" if diff > 0 else "early"
-        self.last.setText(f'Last: <b style="color:{col}">{dur:.3f}s</b>  ({abs(diff):.0f} ms {word})')
+        word = "late" if diff > 0 else "early" if diff < 0 else "perfect"
+        src = f" · {source}" if source and source != "hud" else ""
+        self.last.setText(
+            f'Last: <b style="color:{col}">{dur:.3f}s</b>  ({abs(diff):.0f} ms {word}{src})'
+        )
+        if LEARNER.observe(self.s, self.cfg, dur, source=source or "hud"):
+            save_config(self.cfg)
+            self.show_value()
+            i = self.arch.findData("custom")
+            if i >= 0:
+                self.arch.setCurrentIndex(i)
+            self.learn_lbl.setText(f"{dot(self.t['accent'])} {LEARNER.note}")
+        elif self.s.adaptive_learn and LEARNER.note:
+            self.learn_lbl.setText(f"{dot(self.t['muted'])} {LEARNER.note}")
 
     # ---------------------------------------------------------------- game window
     def refresh_windows(self):
@@ -1508,6 +1800,7 @@ class Panel(QWidget):
                 self.win.blockSignals(False)
             note = ""
         self.game = g
+        set_game_target(g)
         need_admin = False
         ok = self.t["accent"]
         if g:
@@ -1645,6 +1938,11 @@ class XboxMacroBar(QWidget):
             bits.append(f"{dot(col)} Feeder: {detail or st}")
             bits.append(f"{dot(self.t['accent'] if hh else WARN)} HidHide: "
                         + ("found" if hh else "not found — install for reliable pad hide"))
+        mode = getattr(self.s, "cue_mode", "timer")
+        bits.append(f"{dot(self.t['accent'])} Cue: {mode}"
+                    + (" · learn ON" if getattr(self.s, "adaptive_learn", False) else ""))
+        if self.s.uses_meter_cue() and METER_CUE.detail:
+            bits.append(f"{dot(self.t['muted'])} Meter: {METER_CUE.detail}")
         if remote_play_running():
             bits.append(f"{dot(self.t['accent'])} Xbox Remote / cloud client running")
         self.status.setText("<br>".join(bits))
@@ -1773,8 +2071,12 @@ def main(argv=None):
                 elif kind == "cue":
                     hud.on_cue(val)
                 elif kind == "release":
-                    hud.on_release(val)
-                    panel.show_result(val)
+                    if isinstance(val, tuple):
+                        dur, source = val[0], (val[1] if len(val) > 1 else "hud")
+                    else:
+                        dur, source = val, "hud"
+                    hud.on_release(dur)
+                    panel.show_result(dur, source=source)
         except queue.Empty:
             pass
 

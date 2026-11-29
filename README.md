@@ -5,7 +5,7 @@ A practice aid for jump-shot timing. Set your release time (say 0.410 s). When y
 ![Panel](docs/panel.png) ![Theme editor](docs/theme.png)
 ![Meter](docs/meter.png)
 
-It does not read game memory or inject into the game process. By default it only reads your controller and the HOME / END keys.
+It does not read game memory or inject into the game process. By default it only reads your controller and the HOME / END keys. Optional **meter cue** watches on-screen timing-green pixels via window capture (still no memory reads).
 
 Optional **Auto-Release** and the standalone **Xbox Macro** are **offline / practice only**. When enabled they mirror your Xbox pad through a ViGEm virtual controller and clear the shoot button at your release time (keyboard KEYUP is a fallback). Do not use them in online competitive play — they may violate game ToS.
 
@@ -37,6 +37,8 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 - **Lag offset**: fires the cue earlier by this many ms to make up for sound or display delay.
 - **Sound / Flash**: which cues to use. **Test** plays a demo.
 - **Auto-Release** (off by default): **offline / practice only.** At the cue, clears shoot on the ViGEm virtual pad and sends a keyboard KEYUP for **KB SHOOT**.
+- **Cue source**: **Timer** (default open-loop), **Meter** (screen-pixel green watch), or **Both** (whichever fires first). No game memory.
+- **Adaptive Learn** (off by default): after each shot, nudges your release from HUD early/late feedback (and meter-vs-timer timing). Caps per-shot changes; switches archetype to Custom.
 - **Xbox Macro** strip: same pad feeder, simpler UI — detect controller, hold X, auto-release at the timer.
 - Meter result colours: green within 15 ms, orange within 40 ms, red beyond.
 
