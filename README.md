@@ -24,13 +24,13 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 
 ## Auto-Release / Xbox Macro setup (practice)
 1. Install **[ViGEmBus](https://github.com/nefarius/ViGEmBus/releases)** (required for pad auto-release).
-2. Install **[HidHide](https://github.com/nefarius/HidHide/releases)** (strongly recommended). Hide your physical Xbox controller from the game / Xbox Remote Play client, and whitelist `ShotTimer.exe` so it can still read the pad.
+2. Install **[HidHide](https://github.com/nefarius/HidHide/releases)** (strongly recommended). Hide your physical Xbox controller from the game / Xbox Remote Play client, and whitelist the apps that must still read the pad: a built `ShotTimer.exe`, or both the project `.venv\Scripts\python.exe` / `pythonw.exe` **and** the real interpreter they launch (on this machine the uv home under `%AppData%\Roaming\uv\python\…\python.exe` / `pythonw.exe`). Cloak ON + physical HID hidden; do not hide the ViGEm virtual pad.
 3. Start Shot Timer **before** the game or Remote Play session, turn **Xbox Macro** (or Auto-Release) ON, then hold shoot — at your timer the virtual pad releases shoot even if your finger is still down.
 4. Without HidHide, the game may see both pads and ignore the virtual release.
 5. **Steam:** After enabling HidHide cloak, fully restart Steam + NBA 2K27. In Steam → NBA 2K27 → Properties → Controller, set **Disable Steam Input** so Steam does not keep feeding the physical pad into the game.
 
 ## Settings
-- **Release time**: the big number (live cue target after animation speed). **−** / **+** step the base release by 0.005 s.
+- **Release time**: the big number (live cue target after animation speed). **−** / **+** step the base release by **1 ms** (0.001 s). Click the number to type a value (seconds, or e.g. `350` for 0.350 s).
 - **Archetype**: Custom, Catch & Shoot (0.35s), Tall Forward (0.45s), or Medium Wing (0.40s). Presets set the base release; nudging switches back to Custom.
 - **Animation speed**: multiplies base release (100% = as set). Use this to match jumper animation speed.
 - **Shoot button**: X (2K default on Xbox), A, B, Y, RB or LB. PlayStation pads work through Steam Input or DS4Windows for the HUD; pad Auto-Release targets Xbox / XInput via ViGEm.

@@ -44,8 +44,8 @@ from PySide6.QtCore import QPoint, QRectF, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QButtonGroup, QColorDialog, QComboBox, QDialog, QFontComboBox, QFrame,
-    QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QPushButton, QSlider, QSpinBox,
-    QVBoxLayout, QWidget,
+    QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton,
+    QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
 if IS_WIN:
@@ -333,15 +333,26 @@ class PadFeeder:
     Requires ViGEmBus on the machine. HidHide is recommended so games see only the virtual pad.
     """
 
+    # Keep last physical sample this long when XInput briefly drops mid-shot (stepback / stick).
+    MISS_GRACE_S = 0.12
+    # While shoot is latched (jumper in progress), never drop the last sample / reset ViGEm.
+    LATCH_MISS_GRACE_S = 2.5
+
     def __init__(self):
         self.gamepad = None
         self.virtual_slots = set()
         self.physical_index = None
         self.suppress_shoot = False
+        # While True, force shoot held on the virtual pad until suppress/clear (latched shot).
+        self.latch_shoot = False
         self.status = "off"          # off | ready | mirroring | error
         self.detail = ""
         self._lock = threading.Lock()
         self._wanted = False
+        self._last_pad = None
+        self._last_idx = None
+        self._miss_since = None
+        self._vg_btn_cache = {}
 
     @property
     def active(self):
@@ -393,6 +404,10 @@ class PadFeeder:
         self.virtual_slots = set()
         self.physical_index = None
         self.suppress_shoot = False
+        self.latch_shoot = False
+        self._last_pad = None
+        self._last_idx = None
+        self._miss_since = None
         self.status = "off"
         self.detail = ""
         if g is not None:
@@ -408,27 +423,24 @@ class PadFeeder:
 
     def force_release_shoot(self, shoot_button="X"):
         """Arm suppress and immediately push several cleared reports so the game sees KEY-up."""
+        self.latch_shoot = False
         self.suppress_shoot = True
         self._push_suppressed(shoot_button, bursts=24)
 
     def clear_suppress(self):
         self.suppress_shoot = False
 
-    def _write_report_locked(self, pad, shoot_button, force_clear_shoot=False):
-        """Write one virtual report from a physical pad sample. Caller holds lock."""
-        mask = BUTTONS.get(shoot_button, 0x4000)
-        buttons = pad.wButtons
-        if force_clear_shoot or self.suppress_shoot:
-            buttons &= ~mask
-        report = self.gamepad.report
-        report.wButtons = buttons
-        report.bLeftTrigger = pad.bLeftTrigger
-        report.bRightTrigger = pad.bRightTrigger
-        report.sThumbLX = pad.sThumbLX
-        report.sThumbLY = pad.sThumbLY
-        report.sThumbRX = pad.sThumbRX
-        report.sThumbRY = pad.sThumbRY
-        # Also clear via vgamepad helper when available (some hosts honor this path better).
+    def set_latch_shoot(self, on):
+        """Latch shoot on the virtual pad through stick noise until cue or real release."""
+        with self._lock:
+            self.latch_shoot = bool(on)
+            if not self.latch_shoot and not self.suppress_shoot:
+                pass  # next tick mirrors physical as-is
+
+    def _vg_shoot_btn(self, shoot_button):
+        """Cached vgamepad enum for the configured shoot face button."""
+        if shoot_button in self._vg_btn_cache:
+            return self._vg_btn_cache[shoot_button]
         try:
             import vgamepad as vg
             btn_map = {
@@ -440,10 +452,39 @@ class PadFeeder:
                 "RB": vg.XUSB_BUTTON.XUSB_GAMEPAD_RIGHT_SHOULDER,
             }
             vg_btn = btn_map.get(shoot_button)
-            if vg_btn is not None and (force_clear_shoot or self.suppress_shoot):
-                self.gamepad.release_button(button=vg_btn)
         except Exception:
-            pass
+            vg_btn = None
+        self._vg_btn_cache[shoot_button] = vg_btn
+        return vg_btn
+
+    def _write_report_locked(self, pad, shoot_button, force_clear_shoot=False):
+        """Write one virtual report from a physical pad sample. Caller holds lock."""
+        mask = BUTTONS.get(shoot_button, 0x4000)
+        buttons = pad.wButtons
+        # Hold shoot steady while latched so stepback/XInput flicker cannot re-edge X in-game.
+        latch = self.latch_shoot and not (force_clear_shoot or self.suppress_shoot)
+        if latch:
+            buttons |= mask
+        if force_clear_shoot or self.suppress_shoot:
+            buttons &= ~mask
+        report = self.gamepad.report
+        report.wButtons = buttons
+        report.bLeftTrigger = pad.bLeftTrigger
+        report.bRightTrigger = pad.bRightTrigger
+        report.sThumbLX = pad.sThumbLX
+        report.sThumbLY = pad.sThumbLY
+        report.sThumbRX = pad.sThumbRX
+        report.sThumbRY = pad.sThumbRY
+        # press/release helpers — report bits alone can miss edges on some hosts mid-stick.
+        vg_btn = self._vg_shoot_btn(shoot_button)
+        if vg_btn is not None:
+            try:
+                if force_clear_shoot or self.suppress_shoot:
+                    self.gamepad.release_button(button=vg_btn)
+                elif latch:
+                    self.gamepad.press_button(button=vg_btn)
+            except Exception:
+                pass
         self.gamepad.update()
         return buttons
 
@@ -495,32 +536,57 @@ class PadFeeder:
                 return None, 0
             idx, pad = read_pad_state(self.virtual_slots)
             if pad is None:
-                self.physical_index = None
-                self.status = "ready"
-                self.detail = "Waiting for Xbox controller"
-                try:
-                    self.gamepad.reset()
-                    self.gamepad.update()
-                except Exception:
-                    pass
-                return None, 0
+                # Brief XInput miss: keep last sample so ViGEm does not KEYUP mid-jumper.
+                now = time.perf_counter()
+                if self._miss_since is None:
+                    self._miss_since = now
+                grace_s = self.LATCH_MISS_GRACE_S if self.latch_shoot else self.MISS_GRACE_S
+                grace = (now - self._miss_since) < grace_s
+                if grace and self._last_pad is not None:
+                    idx, pad = self._last_idx, self._last_pad
+                else:
+                    self.physical_index = None
+                    self.status = "ready"
+                    self.detail = "Waiting for Xbox controller"
+                    # Only reset after sustained miss — never mid-latched jumper / one-poll glitch.
+                    if not grace and not self.latch_shoot:
+                        try:
+                            self.gamepad.reset()
+                            self.gamepad.update()
+                        except Exception:
+                            pass
+                        self._last_pad = None
+                        self._last_idx = None
+                    return None, 0
+            else:
+                self._miss_since = None
+                self._last_pad = pad
+                self._last_idx = idx
             self.physical_index = idx
             try:
-                buttons = self._write_report_locked(pad, shoot_button)
+                self._write_report_locked(pad, shoot_button)
             except Exception as e:
                 self.status = "error"
                 self.detail = f"Feeder update failed: {e}"[:90]
                 return idx, pad.wButtons
             self.status = "mirroring"
             extra = " · shoot suppressed" if self.suppress_shoot else ""
+            if self.latch_shoot and not self.suppress_shoot:
+                extra = " · shoot latched" + extra
             rp = " · Remote Play" if remote_play_running() else ""
             st = " · Steam: turn off Steam Input for 2K if release fails" if steam_running() else ""
             self.detail = f"Mirroring pad #{idx} → ViGEm{extra}{rp}{st}"
-            return idx, buttons
+            # Return raw physical buttons (pre-latch) so the timer can debounce real release.
+            return idx, pad.wButtons
 
     def snapshot(self):
         with self._lock:
             return self.status, self.detail, self.active, hidhide_present()
+
+    def last_physical_pad(self):
+        """Latest mirrored physical sample (for stick engagement checks)."""
+        with self._lock:
+            return self._last_pad
 
 
 def steam_running():
@@ -1036,15 +1102,31 @@ class Timer(threading.Thread):
             self.events.put(("cue", now))
         return True, auto_done
 
+    # Require shoot UP this long before ending a latched hold (filters stepback XInput flicker).
+    RELEASE_DEBOUNCE_S = 0.12
+    # Left-stick magnitude (XInput ±32767) treated as running / step-jump engagement.
+    STICK_ENGAGED = 10000
+
+    @staticmethod
+    def _stick_engaged(pad):
+        if pad is None:
+            return False
+        lx, ly = int(pad.sThumbLX), int(pad.sThumbLY)
+        return (lx * lx + ly * ly) >= (Timer.STICK_ENGAGED * Timer.STICK_ENGAGED)
+
     def run(self):
         if IS_WIN:
             ctypes.windll.winmm.timeBeginPeriod(1)
         held = fired = shown = auto_done = False
         t0, last_pad, home, end = 0.0, "init", False, False
+        up_since = None
         last_feeder_status = None
         cue_source = "timer"
+        mask = BUTTONS.get(self.s.button, 0x4000)
+        last_pad_struct = None
         try:
             while self.running:
+                mask = BUTTONS.get(self.s.button, 0x4000)
                 if IS_WIN:
                     h = bool(user32.GetAsyncKeyState(0x24) & 0x8000)  # VK_HOME: panel
                     if h and not home:
@@ -1055,6 +1137,7 @@ class Timer(threading.Thread):
                         self.events.put(("enable", None))
                     end = e
 
+                pad_struct = None
                 # Keep ViGEm mirror warm whenever Auto-Release or Xbox Macro is on.
                 if self.s.wants_auto():
                     pad, btn = FEEDER.tick(self.s.button)
@@ -1064,29 +1147,61 @@ class Timer(threading.Thread):
                         last_feeder_status = (st, detail)
                     if pad is None:
                         # Fall back to raw read if feeder has no physical pad yet.
-                        pad, btn = read_buttons(FEEDER.virtual_slots)
+                        pad, pad_struct = read_pad_state(FEEDER.virtual_slots)
+                        btn = pad_struct.wButtons if pad_struct else 0
+                    else:
+                        # Prefer last feeder sample for stick engagement checks.
+                        pad_struct = FEEDER.last_physical_pad()
                 else:
-                    pad, btn = read_buttons()
+                    pad, pad_struct = read_pad_state()
+                    btn = pad_struct.wButtons if pad_struct else 0
                     FEEDER.clear_suppress()
+                    FEEDER.set_latch_shoot(False)
 
+                if pad_struct is not None:
+                    last_pad_struct = pad_struct
                 if pad != last_pad:
                     self.events.put(("pad", pad))
                     last_pad = pad
-                down = bool(btn & BUTTONS.get(self.s.button, 0x4000))
                 now = time.perf_counter()
+                stick_on = self._stick_engaged(pad_struct or last_pad_struct)
+                # Raw shoot from physical (or missing pad). While a hold is latched, ignore brief
+                # XInput drops / stick-induced flicker so t0 and ViGEm X do not restart mid-shot.
+                if pad is None and held:
+                    raw_down = True
+                else:
+                    raw_down = bool(btn & mask)
+                if raw_down:
+                    up_since = None
+                    down = True
+                elif held and not fired and self.s.wants_auto() and stick_on:
+                    # Running / step-jump: keep hold until cue — stick motion must not cancel.
+                    up_since = None
+                    down = True
+                elif held:
+                    if up_since is None:
+                        up_since = now
+                    down = (now - up_since) < self.RELEASE_DEBOUNCE_S
+                else:
+                    down = False
                 # Timing starts when the button goes down, but nothing shows until it has been
                 # held past hold_ms, so quick taps (steals, passes) never trigger the meter.
                 if down and not held:
                     held, t0, fired, shown, auto_done = True, now, False, False, False
+                    up_since = None
                     cue_source = "timer"
                     FEEDER.clear_suppress()
+                    FEEDER.set_latch_shoot(True)
+                    # Push one latched report immediately so ViGEm X is asserted before stick moves.
+                    if self.s.wants_auto():
+                        FEEDER.tick(self.s.button)
                     METER_CUE.reset()
                     if self.s.wants_auto() or self.s.uses_meter_cue():
                         debug_log._force = True
                         st, detail, active, hh = FEEDER.snapshot()
                         debug_log(
                             f"HOLD start button={self.s.button} target={self.s.target_s:.3f}s "
-                            f"mode={self.s.cue_mode} hold_ms={self.s.hold_ms} "
+                            f"mode={self.s.cue_mode} hold_ms={self.s.hold_ms} stick={int(stick_on)} "
                             f"feeder={st}/{detail!r} active={active} hidhide={hh}"
                         )
                 elif held and down:
@@ -1123,27 +1238,145 @@ class Timer(threading.Thread):
                         if not shown:
                             shown = True
                             self.events.put(("press", t0))
+                        # Cue clears shoot; drop latch so suppress owns the virtual report.
+                        FEEDER.set_latch_shoot(False)
                         fired, auto_done = self._fire_cue(t0, now, cue_source)
                     elif auto_done and self.s.wants_auto():
                         # Keep pushing cleared shoot while finger still down.
                         FEEDER.tick(self.s.button)
                 elif held and not down:
-                    if self.s.wants_auto() or self.s.uses_meter_cue():
+                    # Last chance: if the open-loop timer is already due, fire instead of abandoning
+                    # (seen in logs as HOLD end ~target with fired=False during step-jump).
+                    timer_due = (
+                        self.s.wants_auto()
+                        and not fired
+                        and self.s.uses_timer_cue()
+                        and (now - t0 >= self.s.target_s - self.s.offset_ms / 1000)
+                    )
+                    if timer_due:
+                        if not shown:
+                            shown = True
+                            self.events.put(("press", t0))
+                        FEEDER.set_latch_shoot(False)
+                        fired, auto_done = self._fire_cue(t0, now, "timer-late")
                         debug_log(
-                            f"HOLD end elapsed={(now - t0)*1000:.1f}ms fired={fired} "
-                            f"auto_done={auto_done} meter={METER_CUE.detail}"
+                            f"HOLD end-rescue cue elapsed={(now - t0)*1000:.1f}ms "
+                            f"stick={int(stick_on)} (shoot-up at target during stick/flicker)"
                         )
-                    held = False
-                    METER_CUE.stop_watch()
-                    FEEDER.clear_suppress()
-                    if shown and not auto_done:
-                        self.events.put(("release", (now - t0, "manual")))
-                    auto_done = False
+                        # Stay held with suppress; require a fresh UP debounce before ending.
+                        up_since = now
+                    else:
+                        if self.s.wants_auto() or self.s.uses_meter_cue():
+                            debug_log(
+                                f"HOLD end elapsed={(now - t0)*1000:.1f}ms fired={fired} "
+                                f"auto_done={auto_done} stick={int(stick_on)} meter={METER_CUE.detail}"
+                            )
+                        held = False
+                        up_since = None
+                        METER_CUE.stop_watch()
+                        FEEDER.set_latch_shoot(False)
+                        FEEDER.clear_suppress()
+                        if shown and not auto_done:
+                            self.events.put(("release", (now - t0, "manual")))
+                        auto_done = False
                 time.sleep(0.001)
         finally:
+            FEEDER.set_latch_shoot(False)
             FEEDER.set_wanted(False)
             if IS_WIN:
                 ctypes.windll.winmm.timeEndPeriod(1)
+
+
+# --------------------------------------------------------------------------- release editor (shared by panel + Xbox Macro)
+RELEASE_STEP_S = 0.001  # − / + step = 1 ms
+
+
+class BigReleaseEdit(QLineEdit):
+    """Large release readout. Click (or Tab) to type seconds; Enter / focus-out commits."""
+
+    def __init__(self, on_commit, parent=None):
+        super().__init__(parent)
+        self.setObjectName("big")
+        self.setAlignment(Qt.AlignCenter)
+        self.setFrame(False)
+        self.setToolTip("Click to type release time in seconds (e.g. 0.350)")
+        self._on_commit = on_commit
+        self._guard = False
+        self.editingFinished.connect(self._commit)
+
+    def show_seconds(self, value):
+        if self._guard or self.hasFocus():
+            return
+        self.blockSignals(True)
+        self.setText(f"{float(value):.3f}")
+        self.blockSignals(False)
+
+    def focusInEvent(self, e):
+        super().focusInEvent(e)
+        self.selectAll()
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.clearFocus()
+            return
+        if e.key() == Qt.Key_Escape:
+            self._guard = True
+            try:
+                self.clearFocus()
+            finally:
+                self._guard = False
+            self._on_commit(None)  # revert display
+            return
+        super().keyPressEvent(e)
+
+    def _commit(self):
+        if self._guard:
+            return
+        text = self.text().strip().replace(",", ".")
+        try:
+            val = float(text)
+        except ValueError:
+            self._on_commit(None)
+            return
+        # Allow typing milliseconds (e.g. 350 → 0.350) when clearly not seconds.
+        if val > 2.0 and val <= 2000:
+            val = val / 1000.0
+        val = round(min(2.0, max(0.05, val)), 3)
+        self._on_commit(val)
+
+
+def apply_release_seconds(owner, seconds):
+    """Set base release (seconds), mark archetype Custom, save, refresh linked UIs.
+
+    owner: Panel or XboxMacroBar with .s / .cfg and refresh helpers.
+    seconds: None means refresh display only (invalid / cancelled edit).
+    """
+    if seconds is not None:
+        owner.s.release = float(seconds)
+        owner.s.archetype = "custom"
+        owner.cfg["release"] = owner.s.release
+        owner.cfg["archetype"] = "custom"
+        owner.s.sync_target()
+        save_config(owner.cfg)
+    # Refresh this widget + the other surface if present.
+    if hasattr(owner, "show_value"):
+        owner.show_value()
+        if getattr(owner, "arch", None) is not None and seconds is not None:
+            i = owner.arch.findData("custom")
+            if i >= 0:
+                owner.arch.setCurrentIndex(i)
+    if hasattr(owner, "sync"):
+        owner.sync()
+    panel = getattr(owner, "panel", None)
+    if panel is not None:
+        panel.show_value()
+        if seconds is not None:
+            i = panel.arch.findData("custom")
+            if i >= 0:
+                panel.arch.setCurrentIndex(i)
+    macro = getattr(owner, "macro", None)
+    if macro is not None:
+        macro.sync()
 
 
 # --------------------------------------------------------------------------- theme
@@ -1378,7 +1611,10 @@ def build_qss(t):
 #card {{ background: {rgba(t['panel_bg'], int(255 * t['panel_opacity'] / 100))};
         border: 1px solid rgba(255,255,255,22); border-radius: {r}px; }}
 QLabel#title {{ font-size: {f - 1}px; font-weight: 700; letter-spacing: 3px; color: {mut}; }}
-QLabel#big {{ font-size: {round(f * 3.4)}px; font-weight: 600; }}
+QLabel#big, QLineEdit#big {{ font-size: {round(f * 3.4)}px; font-weight: 600; }}
+QLineEdit#big {{ background: transparent; border: 1px solid transparent; padding: 0 6px;
+                 min-height: 48px; min-width: 118px; selection-background-color: {rgba(acc, 90)}; }}
+QLineEdit#big:focus {{ border: 1px solid {rgba(acc, 200)}; background: rgba(255,255,255,10); }}
 QLabel#unit {{ font-size: {f + 3}px; color: {mut}; padding-bottom: 8px; }}
 QLabel#cap {{ font-size: {f - 2}px; font-weight: 600; letter-spacing: 1.5px; color: {mut}; }}
 QLabel#status {{ font-size: {f - 1}px; color: {mut}; }}
@@ -1484,13 +1720,13 @@ class Panel(QWidget):
         s = self.s
 
         big = QHBoxLayout()
-        big.addWidget(QPushButton("−", objectName="round", clicked=lambda: self.nudge(-0.005)))
+        big.addWidget(QPushButton("−", objectName="round", clicked=lambda: self.nudge(-RELEASE_STEP_S)))
         big.addStretch()
-        self.big = QLabel(objectName="big")
+        self.big = BigReleaseEdit(self._commit_release, self)
         big.addWidget(self.big)
         big.addWidget(QLabel("s", objectName="unit"), 0, Qt.AlignBottom)
         big.addStretch()
-        big.addWidget(QPushButton("+", objectName="round", clicked=lambda: self.nudge(0.005)))
+        big.addWidget(QPushButton("+", objectName="round", clicked=lambda: self.nudge(RELEASE_STEP_S)))
         v.addLayout(big)
         self.last = QLabel("Take a shot to see your release", objectName="status", alignment=Qt.AlignCenter)
         v.addWidget(self.last)
@@ -1811,7 +2047,10 @@ class Panel(QWidget):
     # ---------------------------------------------------------------- settings
     def show_value(self):
         # Big number is the live cue target (release × animation speed).
-        self.big.setText(f"{self.s.target_s:.3f}")
+        self.big.show_seconds(self.s.target_s)
+
+    def _commit_release(self, seconds):
+        apply_release_seconds(self, seconds)
 
     def set_attr(self, key, val):
         setattr(self.s, key, val)
@@ -1819,6 +2058,9 @@ class Panel(QWidget):
         if key in ("release", "animation_speed"):
             self.s.sync_target()
             self.show_value()
+            macro = getattr(self, "macro", None)
+            if macro is not None:
+                macro.sync()
         if key in ("auto_release", "xbox_macro"):
             self.s.sync_feeder()
         save_config(self.cfg)
@@ -1843,19 +2085,13 @@ class Panel(QWidget):
         self.s.sync_target()
         save_config(self.cfg)
         self.show_value()
+        macro = getattr(self, "macro", None)
+        if macro is not None:
+            macro.sync()
 
     def nudge(self, d):
-        # Nudge the base release; switch archetype to Custom so the preset no longer owns it.
-        self.s.release = round(min(2.0, max(0.05, self.s.release + d)), 3)
-        self.s.archetype = "custom"
-        self.cfg["release"] = self.s.release
-        self.cfg["archetype"] = "custom"
-        i = self.arch.findData("custom")
-        if i >= 0:
-            self.arch.setCurrentIndex(i)
-        self.s.sync_target()
-        save_config(self.cfg)
-        self.show_value()
+        # Nudge the base release by 1 ms steps; Custom so a preset no longer owns it.
+        apply_release_seconds(self, round(min(2.0, max(0.05, self.s.release + d)), 3))
 
     def test_cue(self):
         """Play a demo of the meter: fill, cue, and a perfect release."""
@@ -2040,11 +2276,11 @@ class XboxMacroBar(QWidget):
         v.addWidget(QLabel("OFFLINE / PRACTICE ONLY", objectName="cap"))
 
         row = QHBoxLayout()
-        row.addWidget(QPushButton("−", objectName="round", clicked=lambda: self.nudge(-0.005)))
-        self.big = QLabel(objectName="big")
+        row.addWidget(QPushButton("−", objectName="round", clicked=lambda: self.nudge(-RELEASE_STEP_S)))
+        self.big = BigReleaseEdit(self._commit_release, self)
         row.addWidget(self.big, 0, Qt.AlignCenter)
         row.addWidget(QLabel("s", objectName="unit"), 0, Qt.AlignBottom)
-        row.addWidget(QPushButton("+", objectName="round", clicked=lambda: self.nudge(0.005)))
+        row.addWidget(QPushButton("+", objectName="round", clicked=lambda: self.nudge(RELEASE_STEP_S)))
         v.addLayout(row)
 
         self.macro_btn = QPushButton(objectName="pill", checkable=True)
@@ -2072,13 +2308,16 @@ class XboxMacroBar(QWidget):
         self.setStyleSheet(build_qss(self.t))
 
     def sync(self):
-        self.big.setText(f"{self.s.target_s:.3f}")
+        self.big.show_seconds(self.s.target_s)
         on = self.s.xbox_macro
         self.macro_btn.blockSignals(True)
         self.macro_btn.setChecked(on)
         self.macro_btn.setText("Xbox Macro  ON" if on else "Xbox Macro  OFF")
         self.macro_btn.blockSignals(False)
         self.refresh_status()
+
+    def _commit_release(self, seconds):
+        apply_release_seconds(self, seconds)
 
     def refresh_status(self):
         st, detail, active, hh = FEEDER.snapshot()
@@ -2093,12 +2332,13 @@ class XboxMacroBar(QWidget):
             bits.append(f"{dot(col)} Feeder: {detail or st}")
             bits.append(f"{dot(self.t['accent'] if hh else WARN)} HidHide: "
                         + ("found" if hh else "not found — install for reliable pad hide"))
-            # Dual-pad warning: if physical still reaches the game, ViGEm clear cannot finish the shot.
+            # Whitelisted Macro always sees physical+ViGEm when cloak works; that is expected.
+            # Warn only when HidHide is missing (game would also see both) or no pad at all.
             pads = connected_pad_slots()
-            if len(pads) >= 2 and FEEDER.active:
+            if len(pads) >= 2 and FEEDER.active and not hh:
                 bits.append(
                     f"{dot(BAD)} Dual pad ({len(pads)} XInput) — game likely still sees physical X. "
-                    f"Reboot PC after HidHide, keep Steam Input OFF, restart NBA2K27."
+                    f"Install/enable HidHide cloak, keep Steam Input OFF, restart NBA2K27."
                 )
             elif not pads:
                 bits.append(f"{dot(WARN)} No pad visible — plug in controller (reboot if Device Manager says pending).")
@@ -2125,18 +2365,7 @@ class XboxMacroBar(QWidget):
             pass
 
     def nudge(self, d):
-        self.s.release = round(min(2.0, max(0.05, self.s.release + d)), 3)
-        self.s.archetype = "custom"
-        self.cfg["release"] = self.s.release
-        self.cfg["archetype"] = "custom"
-        self.s.sync_target()
-        save_config(self.cfg)
-        self.sync()
-        if self.panel is not None:
-            self.panel.show_value()
-            i = self.panel.arch.findData("custom")
-            if i >= 0:
-                self.panel.arch.setCurrentIndex(i)
+        apply_release_seconds(self, round(min(2.0, max(0.05, self.s.release + d)), 3))
 
     def open_full(self):
         if self.panel is not None and not self.panel.isVisible():
@@ -2182,6 +2411,7 @@ def main(argv=None):
     hud = Hud(s, theme)
     panel = Panel(cfg, s, hud, theme)
     macro = XboxMacroBar(cfg, s, theme, panel)
+    panel.macro = macro  # keep big release editors in sync
     timer = Timer(s)
     # Last visible pair before HOME hid everything — restore together (never swap).
     chrome = {"panel": not args.xbox_macro, "macro": True}
