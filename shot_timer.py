@@ -168,6 +168,10 @@ def load_config():
     mode = str(cfg.get("cue_mode", "timer")).lower().strip()
     cfg["cue_mode"] = mode if mode in CUE_MODES else "timer"
     cfg["adaptive_learn"] = bool(cfg.get("adaptive_learn", False))
+    # One-time rescue: Learn used to nudge from auto timer cues and could pin release at 0.05.
+    if float(cfg.get("release", 0.41)) <= 0.051:
+        cfg["release"] = 0.35
+        cfg["adaptive_learn"] = False
     return cfg
 
 
@@ -902,26 +906,33 @@ class AdaptiveLearner:
         self.shots = 0
 
     def observe(self, settings, cfg, actual_s, source="hud"):
-        """actual_s = hold duration when shoot cleared. Positive (actual-target) = late."""
+        """actual_s = hold duration when shoot cleared. Positive (actual-target) = late.
+
+        Never runs unless Adaptive Learn is explicitly ON. Never learns from our own
+        auto timer/meter cues (that was collapsing the big number toward 0.05s).
+        """
         if not getattr(settings, "adaptive_learn", False):
             return False
-        # Ignore huge manual holds when Auto was on but never fired (e.g. meter-only miss) —
-        # those would drag release toward the floor and break practice.
-        if source == "manual" and settings.wants_auto() and actual_s > settings.target_s + 0.25:
+        src = (source or "hud").lower()
+        # Auto cues fire at the target by design — noise must not move the dial.
+        if src in ("timer", "timer-fallback", "meter") or src.endswith("timer"):
+            self.note = "learn: idle (auto cue — release unchanged)"
+            return False
+        # Ignore huge manual holds when Auto was on but never fired.
+        if src == "manual" and settings.wants_auto() and actual_s > settings.target_s + 0.25:
             self.note = "learn: skipped (auto expected; manual hold too long)"
             return False
         target = settings.target_s
         err = actual_s - target
-        # Ignore near-perfect auto cues (±8 ms) — nothing useful to learn.
         if abs(err) < 0.008:
             self.note = f"learn: on time ({err * 1000:+.0f} ms, {source})"
             return False
-        # Late → shorten timer; early → lengthen. Cap per-shot nudge.
-        step = max(-0.020, min(0.020, -err * 0.40))
+        step = max(-0.015, min(0.015, -err * 0.25))
         if abs(step) < 0.001:
             return False
         old = settings.release
-        settings.release = round(min(2.0, max(0.05, settings.release + step)), 3)
+        # Floor 0.20s so Learn can never collapse practice into unusable 0.05s.
+        settings.release = round(min(2.0, max(0.20, settings.release + step)), 3)
         settings.archetype = "custom"
         cfg["release"] = settings.release
         cfg["archetype"] = "custom"
@@ -1601,12 +1612,12 @@ class Panel(QWidget):
         v.addLayout(src)
         learn_row = QHBoxLayout()
         self.learn_btn = QPushButton("Adaptive Learn", objectName="pill", checkable=True)
-        self.learn_btn.setChecked(s.adaptive_learn)
+        self.learn_btn.setChecked(bool(s.adaptive_learn))
         self.learn_btn.setToolTip(
-            "Optional: nudge release from HUD early/late feedback (and meter vs timer). "
-            "Does not read game memory."
+            "OFF by default. When ON, nudges release only from manual early/late feedback "
+            "(never from Auto timer/meter cues, never below 0.20s). Does not read game memory."
         )
-        self.learn_btn.toggled.connect(lambda on: self.set_attr("adaptive_learn", on))
+        self.learn_btn.toggled.connect(lambda on: self.set_attr("adaptive_learn", bool(on)))
         learn_row.addWidget(self.learn_btn)
         self.learn_lbl = QLabel(objectName="status")
         self.learn_lbl.setWordWrap(True)
@@ -2082,13 +2093,25 @@ class XboxMacroBar(QWidget):
             bits.append(f"{dot(col)} Feeder: {detail or st}")
             bits.append(f"{dot(self.t['accent'] if hh else WARN)} HidHide: "
                         + ("found" if hh else "not found — install for reliable pad hide"))
+            # Dual-pad warning: if physical still reaches the game, ViGEm clear cannot finish the shot.
+            pads = connected_pad_slots()
+            if len(pads) >= 2 and FEEDER.active:
+                bits.append(
+                    f"{dot(BAD)} Dual pad ({len(pads)} XInput) — game likely still sees physical X. "
+                    f"Reboot PC after HidHide, keep Steam Input OFF, restart NBA2K27."
+                )
+            elif not pads:
+                bits.append(f"{dot(WARN)} No pad visible — plug in controller (reboot if Device Manager says pending).")
         mode = getattr(self.s, "cue_mode", "timer")
         bits.append(f"{dot(self.t['accent'])} Cue: {mode}"
-                    + (" · learn ON" if getattr(self.s, "adaptive_learn", False) else ""))
+                    + (" · learn ON" if getattr(self.s, "adaptive_learn", False) else " · learn off"))
         if self.s.uses_meter_cue() and METER_CUE.detail:
             bits.append(f"{dot(self.t['muted'])} Meter: {METER_CUE.detail}")
         if remote_play_running():
-            bits.append(f"{dot(self.t['accent'])} Xbox Remote / cloud client running")
+            bits.append(
+                f"{dot(WARN)} Xbox PC app running — this setup targets local Steam NBA2K27.exe, "
+                f"not cloud/Remote Play input."
+            )
         self.status.setText("<br>".join(bits))
 
     def set_macro(self, on):
