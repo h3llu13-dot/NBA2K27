@@ -65,6 +65,8 @@ DEFAULT_CONFIG = {
     "sound": True,
     "flash": True,
     "window_exe": "",          # "" = auto-detect NBA 2K27
+    "hold_ms": 120,            # ignore taps shorter than this (steals, passes)
+    "enabled": True,           # END turns the overlay on / off
     "meter_y": 0.62,           # meter height on the game window (0 top, 1 bottom)
 }
 
@@ -309,6 +311,8 @@ class Settings:
         self.button = cfg["button"]
         self.sound = cfg["sound"]
         self.flash = cfg["flash"]
+        self.hold_ms = cfg.get("hold_ms", 120)
+        self.enabled = cfg.get("enabled", True)
 
 
 class Timer(threading.Thread):
@@ -321,31 +325,41 @@ class Timer(threading.Thread):
     def run(self):
         if IS_WIN:
             ctypes.windll.winmm.timeBeginPeriod(1)
-        held, t0, fired, last_pad, home = False, 0.0, False, "init", False
+        held, t0, fired, shown, last_pad, home, end = False, 0.0, False, False, "init", False, False
         try:
             while self.running:
                 if IS_WIN:
-                    h = bool(user32.GetAsyncKeyState(0x24) & 0x8000)  # VK_HOME
+                    h = bool(user32.GetAsyncKeyState(0x24) & 0x8000)  # VK_HOME: panel
                     if h and not home:
                         self.events.put(("toggle", None))
                     home = h
+                    e = bool(user32.GetAsyncKeyState(0x23) & 0x8000)  # VK_END: overlay on/off
+                    if e and not end:
+                        self.events.put(("enable", None))
+                    end = e
                 pad, btn = read_buttons()
                 if pad != last_pad:
                     self.events.put(("pad", pad))
                     last_pad = pad
                 down = bool(btn & BUTTONS.get(self.s.button, 0x4000))
                 now = time.perf_counter()
+                # Timing starts when the button goes down, but nothing shows until it has been
+                # held past hold_ms, so quick taps (steals, passes) never trigger the meter.
                 if down and not held:
-                    held, t0, fired = True, now, False
-                    self.events.put(("press", now))
-                elif held and down and not fired and now - t0 >= self.s.target_s - self.s.offset_ms / 1000:
-                    fired = True
-                    if self.s.sound:
-                        play_click()
-                    self.events.put(("cue", now))
+                    held, t0, fired, shown = True, now, False, False
+                elif held and down:
+                    if not shown and self.s.enabled and now - t0 >= self.s.hold_ms / 1000:
+                        shown = True
+                        self.events.put(("press", t0))
+                    if shown and not fired and now - t0 >= self.s.target_s - self.s.offset_ms / 1000:
+                        fired = True
+                        if self.s.sound:
+                            play_click()
+                        self.events.put(("cue", now))
                 elif held and not down:
                     held = False
-                    self.events.put(("release", now - t0))
+                    if shown:
+                        self.events.put(("release", now - t0))
                 time.sleep(0.001)
         finally:
             if IS_WIN:
@@ -369,12 +383,18 @@ class Hud(QWidget):
         self.released = None    # seconds held
         self.cue_at = None
         self.fade_until = 0.0
+        self.toast = None
         self.tick = QTimer(self, interval=8, timeout=self.update)
 
     def place(self, rect):
         x, y, w, h = rect
         if self.geometry().getRect() != (x, y, w, h):
             self.setGeometry(x, y, w, h)
+
+    def show_toast(self, text, color):
+        self.toast = (text, color, time.perf_counter() + 1.2)
+        self.tick.start()
+        self.update()
 
     def on_press(self, t):
         self.t0, self.released, self.cue_at = t, None, None
@@ -388,15 +408,30 @@ class Hud(QWidget):
         self.fade_until = time.perf_counter() + 1.6
 
     def paintEvent(self, _):
-        if self.t0 is None:
-            return
         now = time.perf_counter()
-        if self.released is not None and now > self.fade_until:
-            self.t0 = None
-            self.tick.stop()
-            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        if self.toast:
+            text, color, until = self.toast
+            if now > until:
+                self.toast = None
+            else:
+                p.setOpacity(max(0.0, min(1.0, (until - now) / 0.4)))
+                r = QRectF(self.width() / 2 - 110, self.height() * 0.08, 220, 40)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(10, 12, 18, 200))
+                p.drawRoundedRect(r, 20, 20)
+                p.setFont(QFont(FONT, 12, QFont.DemiBold))
+                p.setPen(QColor(color))
+                p.drawText(r, Qt.AlignCenter, text)
+                p.setOpacity(1.0)
+        if self.t0 is not None and self.released is not None and now > self.fade_until:
+            self.t0 = None
+        if self.t0 is None:
+            if not self.toast:
+                self.tick.stop()
+            p.end()
+            return
         if self.released is not None:
             p.setOpacity(max(0.0, min(1.0, (self.fade_until - now) / 0.5)))
 
@@ -588,9 +623,19 @@ class Panel(QWidget):
         col.addWidget(QLabel("LAG OFFSET", objectName="cap"))
         self.off = QSpinBox(minimum=-300, maximum=300, suffix=" ms", value=s.offset_ms)
         self.off.valueChanged.connect(lambda val: self.set_attr("offset_ms", val))
+        self.off.setToolTip("Fire the cue this much earlier to make up for sound or display delay")
         col.addWidget(self.off)
         row.addLayout(col)
-        row.addSpacing(10)
+        row.addSpacing(6)
+        col = QVBoxLayout()
+        col.addWidget(QLabel("TAP FILTER", objectName="cap"))
+        self.hold = QSpinBox(minimum=0, maximum=300, singleStep=10, suffix=" ms", value=s.hold_ms)
+        self.hold.valueChanged.connect(lambda val: self.set_attr("hold_ms", val))
+        self.hold.setToolTip("Presses shorter than this (steals, passes) never show the meter")
+        col.addWidget(self.hold)
+        row.addLayout(col)
+        v.addLayout(row)
+        row = QHBoxLayout()
         col = QVBoxLayout()
         col.addWidget(QLabel("CUE", objectName="cap"))
         tg = QHBoxLayout()
@@ -600,6 +645,11 @@ class Panel(QWidget):
             b.toggled.connect(lambda on, k=key: self.set_attr(k, on))
             tg.addWidget(b)
         tg.addWidget(QPushButton("Test", objectName="pill", clicked=self.test_cue))
+        tg.addStretch()
+        self.on_btn = QPushButton(objectName="pill", checkable=True, clicked=lambda: self.set_enabled(self.on_btn.isChecked()))
+        self.on_btn.setToolTip("END turns the overlay on / off without opening this panel")
+        self.on_btn.setMinimumWidth(112)
+        tg.addWidget(self.on_btn)
         col.addLayout(tg)
         row.addLayout(col)
         v.addLayout(row)
@@ -621,8 +671,9 @@ class Panel(QWidget):
         self.admin_btn = QPushButton("Restart as admin", objectName="pill", clicked=restart_as_admin)
         self.admin_btn.hide()
         v.addWidget(self.admin_btn)
-        v.addWidget(QLabel("HOME  show / hide   ·   drag to move", objectName="hint", alignment=Qt.AlignCenter))
+        v.addWidget(QLabel("HOME  panel   ·   END  overlay on / off   ·   drag to move", objectName="hint", alignment=Qt.AlignCenter))
 
+        self.sync_enabled()
         self.setFixedWidth(420)
         self.refresh_windows()
         self.show_value()
@@ -686,6 +737,15 @@ class Panel(QWidget):
             self.hud.on_cue(time.perf_counter())
         QTimer.singleShot(ms, cue)
         QTimer.singleShot(ms + 1, lambda: self.hud.on_release(self.s.target_s))
+
+    def set_enabled(self, on):
+        self.set_attr("enabled", on)
+        self.sync_enabled()
+        self.hud.show_toast("SHOT TIMER  ON" if on else "SHOT TIMER  OFF", ACCENT if on else MUTED)
+
+    def sync_enabled(self):
+        self.on_btn.setChecked(self.s.enabled)
+        self.on_btn.setText("Overlay ON" if self.s.enabled else "Overlay OFF")
 
     # status
     def set_pad(self, idx):
@@ -805,6 +865,8 @@ def main():
                 kind, val = timer.events.get_nowait()
                 if kind == "toggle":
                     panel.toggle()
+                elif kind == "enable":
+                    panel.set_enabled(not s.enabled)
                 elif kind == "pad":
                     panel.set_pad(val)
                 elif kind == "press":

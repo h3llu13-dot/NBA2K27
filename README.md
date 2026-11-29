@@ -16,12 +16,14 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 - Auto-detect matches any process or window title containing "NBA2K", "NBA 2K" or "2K27", including a minimized game.
 - If it still says "not found", pick the game from the **Game window** list (↻ refreshes it). The list shows every open window. Your choice is remembered.
 - If the game runs as administrator, Shot Timer shows **Restart as admin**. Without it, Windows can block the HOME key while the game has focus.
+- **END** turns the overlay on and off without opening the panel (a small ON / OFF badge shows over the game).
 - **HOME** shows and hides the panel. Hiding hands focus back to the game. Drag the panel to move it.
 
 ## Settings
 - **Release time**: the big number. **−** / **+** step it by 0.005 s. It saves to the current jumper.
 - **Jumper**: type a name and **Save** to keep a release time per jump shot.
 - **Shoot button**: X (2K default on Xbox), A, B, Y, RB or LB. PlayStation pads work through Steam Input or DS4Windows.
+- **Tap filter** (default 120 ms): the meter only appears once the shoot button is held this long, so quick taps like steals or passes don't trigger it. Timing still counts from the moment you pressed.
 - **Lag offset**: fires the cue earlier by this many ms to make up for sound or display delay.
 - **Sound / Flash**: which cues to use. **Test** plays a demo.
 - Meter result colours: green within 15 ms, orange within 40 ms, red beyond.
