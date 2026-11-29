@@ -19,8 +19,8 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 - If it still says "not found", pick the game from the **Game window** list (↻ refreshes it). The list shows every open window. Your choice is remembered.
 - If the game runs as administrator, Shot Timer shows **Restart as admin**. Without it, Windows can block the HOME key while the game has focus.
 - **END** turns the overlay on and off without opening the panel (a small ON / OFF badge shows over the game).
-- **HOME** shows and hides the full settings panel **and** the Xbox Macro strip together. Hiding hands focus back to the game. Drag the panel to move it.
-- The **Xbox Macro** strip stays available as a simple path (release time + ON/OFF + feeder status). Launch with `ShotTimer.exe --xbox-macro` (or `run_xbox_macro.bat` / `pythonw shot_timer.py --xbox-macro`) to start with that strip only; HOME toggles the strip and full settings (no black console when using `pythonw` / the bat).
+- **HOME** hides or shows the full settings panel and the Xbox Macro strip **together** (one press clears both for in-game; another restores the same pair — it does not swap between the two UIs). Hiding hands focus back to the game. Drag the panel to move it.
+- The **Xbox Macro** strip stays available as a simple path (release time + ON/OFF + feeder status). Launch with `ShotTimer.exe --xbox-macro` (or `run_xbox_macro.bat` / `pythonw shot_timer.py --xbox-macro`) to start with that strip only (no black console when using `pythonw` / the bat).
 
 ## Auto-Release / Xbox Macro setup (practice)
 1. Install **[ViGEmBus](https://github.com/nefarius/ViGEmBus/releases)** (required for pad auto-release).
@@ -53,7 +53,7 @@ Settings and the current theme save to `shot_timer_config.json` next to the exe.
 ```bash
 pip install -r requirements.txt
 pythonw shot_timer.py              # full panel + Xbox Macro strip (no console)
-pythonw shot_timer.py --xbox-macro # compact macro path (HOME toggles strip + panel)
+pythonw shot_timer.py --xbox-macro # compact macro path (HOME hides/shows strip + panel together)
 ```
 On Windows, prefer `pythonw` (or `run_xbox_macro.bat` after creating a `.venv`) so a black console window does not appear. `python shot_timer.py` still works but shows a console.
 

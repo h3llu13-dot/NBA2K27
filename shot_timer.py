@@ -16,8 +16,9 @@ they mirror your Xbox pad through a ViGEm virtual controller and clear the shoot
 at your release time. Keyboard KEYUP remains a fallback. HidHide is recommended so the
 game / Xbox Remote Play sees only the virtual pad.
 
-HOME shows / hides the full settings panel and the Xbox Macro strip together.
-Use --xbox-macro for the compact macro strip (still toggled by HOME).
+HOME hides or shows the full settings panel and the Xbox Macro strip together
+(one press clears both for in-game; another restores them). Use --xbox-macro for
+the compact macro strip.
 """
 
 import argparse
@@ -537,6 +538,20 @@ def looks_like_game(text):
     return any(h in t for h in GAME_HINTS)
 
 
+def is_game_window(w):
+    return bool(w) and (looks_like_game(w.get("exe", "")) or looks_like_game(w.get("title", "")))
+
+
+_SHELL_EXES = {
+    "explorer.exe", "searchhost.exe", "applicationframehost.exe",
+    "shellexperiencehost.exe", "startmenuexperiencehost.exe",
+}
+
+
+def is_shell_window(w):
+    return bool(w) and (w.get("exe") or "").lower() in _SHELL_EXES
+
+
 def find_game(choice):
     """Return (window or None, note). choice is "" for auto, an exe name, or "title:<title>"."""
     wins = list_windows()
@@ -545,15 +560,22 @@ def find_game(choice):
         ws = [w for w in ws if w["rect"][2] >= 200 and w["rect"][3] >= 150] or ws
         return max(ws, key=lambda w: (not w["minimized"], w["rect"][2] * w["rect"][3])) if ws else None
 
+    auto = best([w for w in wins if is_game_window(w)])
     if choice:
         if choice.startswith("title:"):
             hit = best([w for w in wins if w["title"] == choice[6:]])
         else:
             hit = best([w for w in wins if w["exe"].lower() == choice.lower()])
+        # Stale / shell picks (explorer.exe) never win over a live NBA 2K window.
+        if hit and is_game_window(hit):
+            return hit, ""
+        if auto is not None:
+            return auto, "auto"
+        if hit and is_shell_window(hit):
+            return None, "auto"  # clear shell pick back to Auto-detect
         return hit, ""
-    hit = best([w for w in wins if looks_like_game(w["exe"]) or looks_like_game(w["title"])])
-    if hit:
-        return hit, ""
+    if auto is not None:
+        return auto, ""
     running = [n for n in process_names().values() if looks_like_game(n)]
     if running:
         return None, f"{running[0]} is running but its window isn't visible to Shot Timer"
@@ -978,7 +1000,7 @@ class Panel(QWidget):
         outer.setContentsMargins(20, 14, 20, 26)
         outer.addWidget(card)
         outer.setSizeConstraint(QLayout.SetFixedSize)   # panel always hugs the visible tab
-        card.setFixedWidth(400)
+        card.setFixedWidth(440)
         v = QVBoxLayout(card)
         v.setContentsMargins(20, 16, 20, 16)
         v.setSpacing(10)
@@ -1106,7 +1128,9 @@ class Panel(QWidget):
         v.addLayout(row)
 
         v.addWidget(QLabel("CUE", objectName="cap"))
+        # Two rows so "Auto-Release" / "Overlay ON" never clip on the fixed-width card.
         tg = QHBoxLayout()
+        tg.setSpacing(6)
         for key, label in (("sound", "Sound"), ("flash", "Flash")):
             b = QPushButton(label, objectName="pill", checkable=True)
             b.setChecked(getattr(s, key))
@@ -1114,6 +1138,9 @@ class Panel(QWidget):
             tg.addWidget(b)
         tg.addWidget(QPushButton("Test", objectName="pill", clicked=self.test_cue))
         tg.addStretch()
+        v.addLayout(tg)
+        tg2 = QHBoxLayout()
+        tg2.setSpacing(6)
         self.auto_btn = QPushButton("Auto-Release", objectName="pill", checkable=True)
         self.auto_btn.setChecked(s.auto_release)
         self.auto_btn.setToolTip(
@@ -1122,13 +1149,12 @@ class Panel(QWidget):
             "HidHide recommended so the game sees only the virtual pad."
         )
         self.auto_btn.toggled.connect(lambda on: self.set_attr("auto_release", on))
-        tg.addWidget(self.auto_btn)
+        tg2.addWidget(self.auto_btn, 1)
         self.on_btn = QPushButton(objectName="pill", checkable=True,
                                   clicked=lambda: self.set_enabled(self.on_btn.isChecked()))
         self.on_btn.setToolTip("END turns the overlay on / off without opening this panel")
-        self.on_btn.setMinimumWidth(112)
-        tg.addWidget(self.on_btn)
-        v.addLayout(tg)
+        tg2.addWidget(self.on_btn, 1)
+        v.addLayout(tg2)
         v.addWidget(self._sep())
 
         v.addWidget(QLabel("GAME WINDOW", objectName="cap"))
@@ -1422,7 +1448,18 @@ class Panel(QWidget):
         self.track()
 
     def track(self):
-        g, note = find_game(self.cfg.get("window_exe", "")) if IS_WIN else (None, "")
+        choice = self.cfg.get("window_exe", "")
+        g, note = find_game(choice) if IS_WIN else (None, "")
+        # Clear stale non-game picks (e.g. explorer.exe) when NBA 2K is auto-preferred.
+        if note == "auto" and choice:
+            self.cfg["window_exe"] = ""
+            save_config(self.cfg)
+            i = self.win.findData("")
+            if i >= 0:
+                self.win.blockSignals(True)
+                self.win.setCurrentIndex(i)
+                self.win.blockSignals(False)
+            note = ""
         self.game = g
         need_admin = False
         ok = self.t["accent"]
@@ -1507,7 +1544,7 @@ class XboxMacroBar(QWidget):
         hdr.addWidget(QLabel("XBOX MACRO", objectName="title"))
         hdr.addStretch()
         more = QPushButton("Full settings", objectName="pill", clicked=self.open_full)
-        more.setToolTip("HOME toggles this strip and the full panel")
+        more.setToolTip("HOME hides/shows this strip and the full panel together")
         hdr.addWidget(more)
         v.addLayout(hdr)
 
@@ -1593,20 +1630,12 @@ class XboxMacroBar(QWidget):
         if self.panel is not None and not self.panel.isVisible():
             self.panel.toggle()
 
-    def toggle(self):
-        """HOME: hide/show this strip the same way the full panel toggles."""
-        if self.isVisible():
-            self.hide()
-            if IS_WIN and self.panel is not None and self.panel.game and not self.panel.isVisible():
-                user32.SetForegroundWindow(self.panel.game["hwnd"])
-        else:
-            if self.panel is not None and self.panel.game:
-                x, y, _, _ = self.panel.game["rect"]
-                self.move(x + 24, y + 120)
-            elif self.panel is not None and self.panel.isVisible():
-                self.move(self.panel.x(), self.panel.y() + self.panel.height() + 8)
-            self.show()
-            self.raise_()
+    def place_near_panel(self):
+        if self.panel is not None and self.panel.game:
+            x, y, _, _ = self.panel.game["rect"]
+            self.move(x + 24, y + 120)
+        elif self.panel is not None and self.panel.isVisible():
+            self.move(self.panel.x(), self.panel.y() + self.panel.height() + 8)
 
     def mousePressEvent(self, e):
         self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -1623,7 +1652,7 @@ class XboxMacroBar(QWidget):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Shot Timer HUD for NBA 2K27")
     p.add_argument("--xbox-macro", action="store_true",
-                   help="Start with the compact Xbox Macro strip (HOME toggles strip + full settings)")
+                   help="Start with the compact Xbox Macro strip (HOME hides/shows strip + panel together)")
     return p.parse_args(argv)
 
 
@@ -1642,14 +1671,49 @@ def main(argv=None):
     panel = Panel(cfg, s, hud, theme)
     macro = XboxMacroBar(cfg, s, theme, panel)
     timer = Timer(s)
+    # Last visible pair before HOME hid everything — restore together (never swap).
+    chrome = {"panel": not args.xbox_macro, "macro": True}
+
+    def hide_settings_chrome():
+        chrome["panel"] = panel.isVisible()
+        chrome["macro"] = macro.isVisible()
+        if panel.isVisible():
+            panel.hide()
+            panel.hud.set_demo(False)
+        if macro.isVisible():
+            macro.hide()
+        if IS_WIN and panel.game:
+            user32.SetForegroundWindow(panel.game["hwnd"])
+
+    def show_settings_chrome():
+        want_panel = chrome["panel"]
+        want_macro = chrome["macro"]
+        if not want_panel and not want_macro:
+            want_panel, want_macro = True, True
+        if want_panel:
+            panel.refresh_windows()
+            panel.move_to_game()
+            panel.show()
+            panel.hud.set_demo(panel.tab == 1)
+            panel.raise_()
+        if want_macro:
+            macro.place_near_panel()
+            macro.show()
+            macro.raise_()
+
+    def toggle_settings_chrome():
+        """HOME: hide both UIs for in-game, or restore the same pair together."""
+        if panel.isVisible() or macro.isVisible():
+            hide_settings_chrome()
+        else:
+            show_settings_chrome()
 
     def pump():
         try:
             while True:
                 kind, val = timer.events.get_nowait()
                 if kind == "toggle":
-                    panel.toggle()
-                    macro.toggle()
+                    toggle_settings_chrome()
                 elif kind == "enable":
                     panel.set_enabled(not s.enabled)
                 elif kind == "pad":
@@ -1680,14 +1744,12 @@ def main(argv=None):
         panel.hide()
     else:
         panel.show()
+    chrome["panel"] = panel.isVisible()
+    chrome["macro"] = macro.isVisible()
     panel.track()
     # Park the macro strip near the panel / top-left of the game once we know the rect.
     def place_macro():
-        if panel.game:
-            x, y, _, _ = panel.game["rect"]
-            macro.move(x + 24, y + 120)
-        elif panel.isVisible():
-            macro.move(panel.x(), panel.y() + panel.height() + 8)
+        macro.place_near_panel()
     QTimer.singleShot(200, place_macro)
     if PREVIEW:
         return preview(app, panel, hud, macro)
