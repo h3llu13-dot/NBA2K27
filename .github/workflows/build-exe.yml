@@ -19,10 +19,10 @@ jobs:
           python-version: "3.12"
 
       - name: Install PyInstaller
-        run: pip install pyinstaller==6.11.1 PySide6==6.8.1
+        run: pip install pyinstaller==6.11.1 PySide6==6.8.1 vgamepad==0.2.0
 
       - name: Build ShotTimer.exe
-        run: pyinstaller --onefile --noconsole --name ShotTimer --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick --exclude-module PySide6.QtMultimedia --exclude-module PySide6.Qt3DCore shot_timer.py
+        run: pyinstaller --onefile --noconsole --name ShotTimer --hidden-import=vgamepad --collect-all vgamepad --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick --exclude-module PySide6.QtMultimedia --exclude-module PySide6.Qt3DCore shot_timer.py
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

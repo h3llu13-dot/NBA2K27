@@ -5,7 +5,9 @@ A practice aid for jump-shot timing. Set your release time (say 0.410 s). When y
 ![Panel](docs/panel.png) ![Theme editor](docs/theme.png)
 ![Meter](docs/meter.png)
 
-It reads your controller and the HOME key only. It does not read game memory, inject into the game, or press buttons for you.
+It does not read game memory or inject into the game process. By default it only reads your controller and the HOME / END keys. Optional **meter cue** watches on-screen timing-green pixels via window capture (still no memory reads).
+
+Optional **Auto-Release** and the standalone **Xbox Macro** are **offline / practice only**. When enabled they mirror your Xbox pad through a ViGEm virtual controller and clear the shoot button at your release time (keyboard KEYUP is a fallback). Do not use them in online competitive play — they may violate game ToS.
 
 ## Download
 Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/NBA2K27/releases/tag/latest) and double-click it. Windows SmartScreen may warn because the exe isn't signed: click "More info" then "Run anyway". Every push to `main` rebuilds it.
@@ -17,14 +19,28 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 - If it still says "not found", pick the game from the **Game window** list (↻ refreshes it). The list shows every open window. Your choice is remembered.
 - If the game runs as administrator, Shot Timer shows **Restart as admin**. Without it, Windows can block the HOME key while the game has focus.
 - **END** turns the overlay on and off without opening the panel (a small ON / OFF badge shows over the game).
-- **HOME** shows and hides the panel. Hiding hands focus back to the game. Drag the panel to move it.
+- **HOME** hides or shows the full settings panel and the Xbox Macro strip **together** (one press clears both for in-game; another restores the same pair — it does not swap between the two UIs). Hiding hands focus back to the game. Drag the panel to move it.
+- The **Xbox Macro** strip stays available as a simple path (release time + ON/OFF + feeder status). Launch with `ShotTimer.exe --xbox-macro` (or `run_xbox_macro.bat` / `pythonw shot_timer.py --xbox-macro`) to start with that strip only (no black console when using `pythonw` / the bat).
+
+## Auto-Release / Xbox Macro setup (practice)
+1. Install **[ViGEmBus](https://github.com/nefarius/ViGEmBus/releases)** (required for pad auto-release).
+2. Install **[HidHide](https://github.com/nefarius/HidHide/releases)** (strongly recommended). Hide your physical Xbox controller from the game / Xbox Remote Play client, and whitelist `ShotTimer.exe` so it can still read the pad.
+3. Start Shot Timer **before** the game or Remote Play session, turn **Xbox Macro** (or Auto-Release) ON, then hold shoot — at your timer the virtual pad releases shoot even if your finger is still down.
+4. Without HidHide, the game may see both pads and ignore the virtual release.
+5. **Steam:** After enabling HidHide cloak, fully restart Steam + NBA 2K27. In Steam → NBA 2K27 → Properties → Controller, set **Disable Steam Input** so Steam does not keep feeding the physical pad into the game.
 
 ## Settings
-- **Release time**: the big number. **−** / **+** step it by 0.005 s.
-- **Shoot button**: X (2K default on Xbox), A, B, Y, RB or LB. PlayStation pads work through Steam Input or DS4Windows.
+- **Release time**: the big number (live cue target after animation speed). **−** / **+** step the base release by 0.005 s.
+- **Archetype**: Custom, Catch & Shoot (0.35s), Tall Forward (0.45s), or Medium Wing (0.40s). Presets set the base release; nudging switches back to Custom.
+- **Animation speed**: multiplies base release (100% = as set). Use this to match jumper animation speed.
+- **Shoot button**: X (2K default on Xbox), A, B, Y, RB or LB. PlayStation pads work through Steam Input or DS4Windows for the HUD; pad Auto-Release targets Xbox / XInput via ViGEm.
 - **Tap filter** (default 120 ms): the meter only appears once the shoot button is held this long, so quick taps like steals or passes don't trigger it. Timing still counts from the moment you pressed.
 - **Lag offset**: fires the cue earlier by this many ms to make up for sound or display delay.
 - **Sound / Flash**: which cues to use. **Test** plays a demo.
+- **Auto-Release** (off by default): **offline / practice only.** At the cue, clears shoot on the ViGEm virtual pad and sends a keyboard KEYUP for **KB SHOOT**.
+- **Cue source**: **Timer** (default open-loop), **Meter** (screen-pixel green watch), or **Both** (whichever fires first). No game memory.
+- **Adaptive Learn** (off by default): when explicitly ON, nudges release only from **manual** early/late feedback (never from Auto timer/meter cues, never below 0.20s). Leave OFF until in-game ViGEm release works.
+- **Xbox Macro** strip: same pad feeder, simpler UI — detect controller, hold X, auto-release at the timer.
 - Meter result colours: green within 15 ms, orange within 40 ms, red beyond.
 
 ## Theme editor
@@ -37,4 +53,15 @@ Open the **THEME** tab in the panel. While it's open, a sample meter stays on sc
 Settings and the current theme save to `shot_timer_config.json` next to the exe.
 
 ## Run from source
-`pip install PySide6` then `python shot_timer.py` (Windows).
+```bash
+pip install -r requirements.txt
+pythonw shot_timer.py              # full panel + Xbox Macro strip (no console)
+pythonw shot_timer.py --xbox-macro # compact macro path (HOME hides/shows strip + panel together)
+```
+On Windows, prefer `pythonw` (or `run_xbox_macro.bat` after creating a `.venv`) so a black console window does not appear. `python shot_timer.py` still works but shows a console.
+
+```bat
+run_xbox_macro.bat
+```
+
+Windows only for live overlay / ViGEm. ViGEmBus must be installed for pad Auto-Release.
