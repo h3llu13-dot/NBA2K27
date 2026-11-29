@@ -1,15 +1,17 @@
 """
-Shot Timer Overlay  (step 1)
+Shot Timer HUD for NBA 2K27
 
-A practice aid for jump-shot timing. You enter a release time (for example 0.41 s).
-When you press your shoot button, the app starts a timer and gives you a cue
-(a screen flash and/or a click sound) at that moment, so you know when to let go.
+A practice aid for jump-shot timing. You set a release time (for example 0.410 s).
+When you press your shoot button, an animated meter appears over the game and fills
+toward your release point, with a green flash and a click right at that moment.
+After the shot it shows how early or late you let go.
 
-It only READS your controller. It never presses, holds or releases any button.
+How it sits on the game: a borderless, click-through, always-on-top layer sized to
+the game window. It finds the game by its process name (NBA2K27.exe) or a window you pick.
+It only READS your controller and the HOME key. It never reads or writes game memory,
+never injects into the game, and never presses or releases a button for you.
 
-Requirements: Windows 10/11, Python 3.9+ (tkinter and winsound ship with Python),
-an XInput controller (Xbox controller, or a PlayStation pad through Steam Input/DS4Windows).
-Run the game in Borderless / Windowed mode so the overlay can draw on top.
+HOME shows / hides the settings panel.
 """
 
 import ctypes
@@ -22,63 +24,36 @@ import sys
 import tempfile
 import threading
 import time
-import tkinter as tk
-from tkinter import ttk
 
-if sys.platform != "win32":
-    sys.exit("This app runs on Windows only.")
+IS_WIN = sys.platform == "win32"
+PREVIEW = os.environ.get("SHOT_TIMER_PREVIEW")  # render screenshots on non-Windows for review
 
-import winsound  # noqa: E402
+# Use physical pixels so Win32 window rectangles line up with Qt coordinates.
+os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "0")
 
-# Next to the .exe when built with PyInstaller, next to the script otherwise
+from PySide6.QtCore import QPoint, QRectF, Qt, QTimer  # noqa: E402
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication, QButtonGroup, QComboBox, QFrame, QGraphicsDropShadowEffect,
+    QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+)
+
+if IS_WIN:
+    import winsound
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 CONFIG_PATH = os.path.join(APP_DIR, "shot_timer_config.json")
 
-# --------------------------------------------------------------------------- XInput
-BUTTONS = {
-    "X": 0x4000, "A": 0x1000, "B": 0x2000, "Y": 0x8000,
-    "RB": 0x0200, "LB": 0x0100,
-}
-
-
-class XINPUT_GAMEPAD(ctypes.Structure):
-    _fields_ = [
-        ("wButtons", ctypes.c_ushort),
-        ("bLeftTrigger", ctypes.c_ubyte),
-        ("bRightTrigger", ctypes.c_ubyte),
-        ("sThumbLX", ctypes.c_short),
-        ("sThumbLY", ctypes.c_short),
-        ("sThumbRX", ctypes.c_short),
-        ("sThumbRY", ctypes.c_short),
-    ]
-
-
-class XINPUT_STATE(ctypes.Structure):
-    _fields_ = [("dwPacketNumber", ctypes.c_ulong), ("Gamepad", XINPUT_GAMEPAD)]
-
-
-def load_xinput():
-    for name in ("xinput1_4", "xinput1_3", "xinput9_1_0"):
-        try:
-            return getattr(ctypes.windll, name)
-        except OSError:
-            continue
-    return None
-
-
-XINPUT = load_xinput()
-
-
-def read_buttons():
-    """Return (pad_index, wButtons) for the first connected pad, or (None, 0)."""
-    if XINPUT is None:
-        return None, 0
-    state = XINPUT_STATE()
-    for i in range(4):
-        if XINPUT.XInputGetState(i, ctypes.byref(state)) == 0:
-            return i, state.Gamepad.wButtons
-    return None, 0
-
+# --------------------------------------------------------------------------- palette
+ACCENT = "#2BE47A"
+TEXT = "#E9EDF3"
+MUTED = "#8B94A5"
+WARN = "#FFB547"
+BAD = "#FF5A5F"
+FONT = "Segoe UI Variable Display" if IS_WIN else "DejaVu Sans"
 
 # --------------------------------------------------------------------------- config
 DEFAULT_CONFIG = {
@@ -88,22 +63,24 @@ DEFAULT_CONFIG = {
     "offset_ms": 0,
     "sound": True,
     "flash": True,
+    "window_exe": "",          # "" = auto-detect NBA 2K27
+    "meter_y": 0.62,           # meter height on the game window (0 top, 1 bottom)
 }
 
 
 def load_config():
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-        merged = dict(DEFAULT_CONFIG)
-        merged.update(cfg)
-        if not merged["profiles"]:
-            merged["profiles"] = dict(DEFAULT_CONFIG["profiles"])
-        if merged["active"] not in merged["profiles"]:
-            merged["active"] = next(iter(merged["profiles"]))
-        return merged
-    except (OSError, ValueError):
-        return json.loads(json.dumps(DEFAULT_CONFIG))
+            cfg = dict(DEFAULT_CONFIG, **json.load(f))
+    except (OSError, ValueError, TypeError):
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if not cfg["profiles"]:
+        cfg["profiles"] = {"Default": 0.41}
+    if cfg["active"] not in cfg["profiles"]:
+        cfg["active"] = next(iter(cfg["profiles"]))
+    if cfg["button"] not in BUTTONS:
+        cfg["button"] = "X"
+    return cfg
 
 
 def save_config(cfg):
@@ -114,406 +91,654 @@ def save_config(cfg):
         pass
 
 
+# --------------------------------------------------------------------------- controller (XInput, read only)
+BUTTONS = {"X": 0x4000, "A": 0x1000, "B": 0x2000, "Y": 0x8000, "RB": 0x0200, "LB": 0x0100}
+
+
+class XINPUT_GAMEPAD(ctypes.Structure):
+    _fields_ = [("wButtons", ctypes.c_ushort), ("bLeftTrigger", ctypes.c_ubyte),
+                ("bRightTrigger", ctypes.c_ubyte), ("sThumbLX", ctypes.c_short),
+                ("sThumbLY", ctypes.c_short), ("sThumbRX", ctypes.c_short), ("sThumbRY", ctypes.c_short)]
+
+
+class XINPUT_STATE(ctypes.Structure):
+    _fields_ = [("dwPacketNumber", ctypes.c_ulong), ("Gamepad", XINPUT_GAMEPAD)]
+
+
+def _load_xinput():
+    if not IS_WIN:
+        return None
+    for name in ("xinput1_4", "xinput1_3", "xinput9_1_0"):
+        try:
+            return getattr(ctypes.windll, name)
+        except OSError:
+            pass
+    return None
+
+
+XINPUT = _load_xinput()
+
+
+def read_buttons():
+    if XINPUT is None:
+        return None, 0
+    st = XINPUT_STATE()
+    for i in range(4):
+        if XINPUT.XInputGetState(i, ctypes.byref(st)) == 0:
+            return i, st.Gamepad.wButtons
+    return None, 0
+
+
+# --------------------------------------------------------------------------- windows (titles, process names, rects only)
+AUTO_EXES = ("nba2k27.exe",)
+AUTO_HINTS = ("nba2k", "nba 2k")
+
+
+def _exe_of(hwnd):
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    h = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION: name only
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(520)
+        size = wintypes.DWORD(520)
+        if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value)
+        return ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def _client_rect(hwnd):
+    r = wintypes.RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(r))
+    pt = wintypes.POINT(0, 0)
+    user32.ClientToScreen(hwnd, ctypes.byref(pt))
+    return pt.x, pt.y, r.right - r.left, r.bottom - r.top
+
+
+def list_windows():
+    """Visible top-level windows as dicts: hwnd, title, exe, rect."""
+    if not IS_WIN:
+        return []
+    out = []
+    own_pid = os.getpid()
+    Proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def cb(hwnd, _):
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == own_pid:
+            return True
+        n = user32.GetWindowTextLengthW(hwnd)
+        title = ""
+        if n:
+            b = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, b, n + 1)
+            title = b.value
+        rect = _client_rect(hwnd)
+        if rect[2] >= 320 and rect[3] >= 240:
+            out.append({"hwnd": hwnd, "title": title, "exe": _exe_of(hwnd), "rect": rect})
+        return True
+
+    user32.EnumWindows(Proc(cb), 0)
+    return out
+
+
+def find_game(window_exe):
+    """Pick the game window: the chosen exe, else NBA2K27.exe, else a 2K-looking name or title."""
+    wins = list_windows()
+
+    def biggest(ws):
+        return max(ws, key=lambda w: w["rect"][2] * w["rect"][3]) if ws else None
+
+    if window_exe:
+        return biggest([w for w in wins if w["exe"].lower() == window_exe.lower()])
+    hit = biggest([w for w in wins if w["exe"].lower() in AUTO_EXES])
+    if hit:
+        return hit
+    return biggest([w for w in wins if any(h in (w["exe"] + " " + w["title"]).lower() for h in AUTO_HINTS)])
+
+
 # --------------------------------------------------------------------------- sound
-def make_click_wav():
-    """Write a short 1.5 kHz click to a temp WAV and return its path."""
+def _make_click():
     rate, dur, freq = 44100, 0.045, 1500
     n = int(rate * dur)
-    frames = bytearray()
-    for i in range(n):
-        env = 1.0 - i / n
-        frames += struct.pack("<h", int(26000 * env * math.sin(2 * math.pi * freq * i / rate)))
-    header = b"RIFF" + struct.pack("<I", 36 + len(frames)) + b"WAVEfmt "
-    header += struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
-    header += b"data" + struct.pack("<I", len(frames))
+    data = b"".join(struct.pack("<h", int(24000 * (1 - i / n) * math.sin(2 * math.pi * freq * i / rate)))
+                    for i in range(n))
+    hdr = b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + \
+        struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16) + b"data" + struct.pack("<I", len(data))
     path = os.path.join(tempfile.gettempdir(), "shot_timer_click.wav")
     with open(path, "wb") as f:
-        f.write(header + frames)
+        f.write(hdr + data)
     return path
 
 
-CLICK_WAV = make_click_wav()
+CLICK = _make_click()
 
 
 def play_click():
-    winsound.PlaySound(CLICK_WAV, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+    if IS_WIN:
+        winsound.PlaySound(CLICK, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
 
 
 # --------------------------------------------------------------------------- timing thread
-class Timer(threading.Thread):
-    """Polls the controller about every 1 ms and fires the cue at press + target."""
+class Settings:
+    def __init__(self, cfg):
+        self.target_s = cfg["profiles"][cfg["active"]]
+        self.offset_ms = cfg["offset_ms"]
+        self.button = cfg["button"]
+        self.sound = cfg["sound"]
+        self.flash = cfg["flash"]
 
-    def __init__(self, app):
+
+class Timer(threading.Thread):
+    """Polls the controller and HOME key about every 1 ms. Fires the cue at press + target."""
+
+    def __init__(self, s):
         super().__init__(daemon=True)
-        self.app = app
-        self.events = queue.Queue()
-        self.running = True
+        self.s, self.events, self.running = s, queue.Queue(), True
 
     def run(self):
-        winmm = ctypes.windll.winmm
-        winmm.timeBeginPeriod(1)  # 1 ms sleep resolution
+        if IS_WIN:
+            ctypes.windll.winmm.timeBeginPeriod(1)
+        held, t0, fired, last_pad, home = False, 0.0, False, "init", False
         try:
-            held = False
-            pressed_at = 0.0
-            fired = False
-            last_pad = "init"
-            home_down = False
             while self.running:
-                # HOME key toggles the adjust panel (read only, nothing is sent to the game)
-                h = bool(ctypes.windll.user32.GetAsyncKeyState(VK_HOME) & 0x8000)
-                if h and not home_down:
-                    self.events.put(("toggle", None))
-                home_down = h
-
-                pad, buttons = read_buttons()
+                if IS_WIN:
+                    h = bool(user32.GetAsyncKeyState(0x24) & 0x8000)  # VK_HOME
+                    if h and not home:
+                        self.events.put(("toggle", None))
+                    home = h
+                pad, btn = read_buttons()
                 if pad != last_pad:
                     self.events.put(("pad", pad))
                     last_pad = pad
-                mask = BUTTONS.get(self.app.button, BUTTONS["X"])
-                down = bool(buttons & mask)
+                down = bool(btn & BUTTONS.get(self.s.button, 0x4000))
                 now = time.perf_counter()
-
                 if down and not held:
-                    held, pressed_at, fired = True, now, False
-                    self.events.put(("press", None))
-                elif held and down and not fired:
-                    cue_at = self.app.target_s - self.app.offset_ms / 1000.0
-                    if now - pressed_at >= cue_at:
-                        fired = True
-                        if self.app.sound:
-                            play_click()
-                        self.events.put(("cue", None))
+                    held, t0, fired = True, now, False
+                    self.events.put(("press", now))
+                elif held and down and not fired and now - t0 >= self.s.target_s - self.s.offset_ms / 1000:
+                    fired = True
+                    if self.s.sound:
+                        play_click()
+                    self.events.put(("cue", now))
                 elif held and not down:
                     held = False
-                    self.events.put(("release", now - pressed_at))
+                    self.events.put(("release", now - t0))
                 time.sleep(0.001)
         finally:
-            winmm.timeEndPeriod(1)
+            if IS_WIN:
+                ctypes.windll.winmm.timeEndPeriod(1)
 
 
-# --------------------------------------------------------------------------- game window
-VK_HOME = 0x24
-GAME_TITLE_HINTS = ("NBA 2K27", "NBA2K27", "NBA 2K")
+# --------------------------------------------------------------------------- HUD layer
+class Hud(QWidget):
+    """Game-sized, click-through, transparent layer over the game. Draws the release meter."""
 
+    W, H = 340, 16
 
-class RECT(ctypes.Structure):
-    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
-                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+    def __init__(self, s):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                         | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.s = s
+        self.meter_y = 0.62
+        self.t0 = None          # press time
+        self.released = None    # seconds held
+        self.cue_at = None
+        self.fade_until = 0.0
+        self.tick = QTimer(self, interval=8, timeout=self.update)
 
+    def place(self, rect):
+        x, y, w, h = rect
+        if self.geometry().getRect() != (x, y, w, h):
+            self.setGeometry(x, y, w, h)
 
-def find_game_window():
-    """Return (hwnd, (left, top, width, height)) of a visible window whose title
-    contains a 2K title hint, or (None, None). Only looks at window titles and positions."""
-    user32 = ctypes.windll.user32
-    found = []
-    EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def on_press(self, t):
+        self.t0, self.released, self.cue_at = t, None, None
+        self.tick.start()
 
-    def cb(hwnd, _):
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        n = user32.GetWindowTextLengthW(hwnd)
-        if n:
-            buf = ctypes.create_unicode_buffer(n + 1)
-            user32.GetWindowTextW(hwnd, buf, n + 1)
-            title = buf.value
-            if any(h.lower() in title.lower() for h in GAME_TITLE_HINTS) and "shot timer" not in title.lower():
-                found.append(hwnd)
-                return False
-        return True
+    def on_cue(self, t):
+        self.cue_at = t
 
-    user32.EnumWindows(EnumProc(cb), 0)
-    if not found:
-        return None, None
-    r = RECT()
-    user32.GetWindowRect(ctypes.c_void_p(found[0]), ctypes.byref(r))
-    if r.right - r.left < 200 or user32.IsIconic(ctypes.c_void_p(found[0])):
-        return None, None
-    return found[0], (r.left, r.top, r.right - r.left, r.bottom - r.top)
+    def on_release(self, dur):
+        self.released = dur
+        self.fade_until = time.perf_counter() + 1.6
 
+    def paintEvent(self, _):
+        if self.t0 is None:
+            return
+        now = time.perf_counter()
+        if self.released is not None and now > self.fade_until:
+            self.t0 = None
+            self.tick.stop()
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if self.released is not None:
+            p.setOpacity(max(0.0, min(1.0, (self.fade_until - now) / 0.5)))
 
-# --------------------------------------------------------------------------- flash overlay
-GWL_EXSTYLE = -20
-WS_EX_LAYERED = 0x00080000
-WS_EX_TRANSPARENT = 0x00000020
-WS_EX_NOACTIVATE = 0x08000000
-WS_EX_TOOLWINDOW = 0x00000080
+        span = max(self.s.target_s * 1.35, 0.25)
+        elapsed = self.released if self.released is not None else now - self.t0
+        frac = min(elapsed / span, 1.0)
+        tgt = self.s.target_s / span
+        win = 0.015 / span
 
+        cx = self.width() / 2
+        top = self.height() * self.meter_y
+        bar = QRectF(cx - self.W / 2, top, self.W, self.H)
 
-def make_click_through(win):
-    win.update_idletasks()
-    hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
-    style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-    style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
-    ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+        # backdrop
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(10, 12, 18, 170))
+        p.drawRoundedRect(bar.adjusted(-14, -12, 14, 34), 14, 14)
 
+        # track
+        p.setBrush(QColor(255, 255, 255, 28))
+        p.drawRoundedRect(bar, self.H / 2, self.H / 2)
 
-class Flash(tk.Toplevel):
-    """A bar near the centre of the screen that turns green at the cue. Clicks pass through it."""
+        # green window around the target (+/- 15 ms)
+        p.setBrush(QColor(43, 228, 122, 70))
+        p.drawRect(QRectF(bar.left() + (tgt - win) * bar.width(), bar.top(), 2 * win * bar.width(), bar.height()))
 
-    def __init__(self, master):
-        super().__init__(master)
-        self.overrideredirect(True)
-        self.attributes("-topmost", True)
-        self.attributes("-alpha", 0.0)
-        w, h = 260, 26
-        sx, sy = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"{w}x{h}+{(sx - w) // 2}+{int(sy * 0.62)}")
-        self.configure(bg="#18e05a")
-        make_click_through(self)
-        self._hide_job = None
-        self._w, self._h = w, h
-
-    def place_on(self, rect):
-        """Centre the bar horizontally on the game window, a bit below the middle."""
-        left, top, width, height = rect
-        x = left + (width - self._w) // 2
-        y = top + int(height * 0.62)
-        self.geometry(f"{self._w}x{self._h}+{x}+{y}")
-
-    def show(self, color="#18e05a", ms=140):
-        self.configure(bg=color)
-        self.attributes("-alpha", 0.9)
-        if self._hide_job:
-            self.after_cancel(self._hide_job)
-        self._hide_job = self.after(ms, lambda: self.attributes("-alpha", 0.0))
-
-
-# --------------------------------------------------------------------------- control panel
-class App(tk.Tk):
-    def __init__(self):
-        super().__init__()
-        self.cfg = load_config()
-        self.title("Shot Timer")
-        self.overrideredirect(True)          # no title bar: it sits on the game like an in-game panel
-        self.attributes("-topmost", True)
-        self.attributes("-alpha", 0.93)
-        self.resizable(False, False)
-        self.panel_visible = True
-        self.game_hwnd = None
-        self.game_rect = None
-
-        # values read by the timing thread (plain attributes, set from the UI thread)
-        self.target_s = self.cfg["profiles"][self.cfg["active"]]
-        self.offset_ms = self.cfg["offset_ms"]
-        self.button = self.cfg["button"]
-        self.sound = self.cfg["sound"]
-        self.flash_on = self.cfg["flash"]
-
-        self._build_ui()
-        self.flash = Flash(self)
-        self.timer = Timer(self)
-        self.timer.start()
-        self.after(4, self._pump)
-        self.after(100, self._track_game)
-        self.protocol("WM_DELETE_WINDOW", self._quit)
-
-    # ---- UI
-    def _build_ui(self):
-        pad = {"padx": 6, "pady": 3}
-        f = ttk.Frame(self, padding=8)
-        f.grid()
-
-        ttk.Label(f, text="Jumper profile").grid(row=0, column=0, sticky="w", **pad)
-        self.profile_var = tk.StringVar(value=self.cfg["active"])
-        self.profile_box = ttk.Combobox(f, textvariable=self.profile_var, width=18,
-                                        values=list(self.cfg["profiles"]))
-        self.profile_box.grid(row=0, column=1, columnspan=2, sticky="we", **pad)
-        self.profile_box.bind("<<ComboboxSelected>>", lambda e: self._select_profile())
-
-        ttk.Label(f, text="Release time (s)").grid(row=1, column=0, sticky="w", **pad)
-        self.release_var = tk.StringVar(value=f"{self.target_s:.3f}".rstrip("0").rstrip("."))
-        rf = ttk.Frame(f)
-        rf.grid(row=1, column=1, sticky="w", **pad)
-        ttk.Button(rf, text="-", width=2, command=lambda: self._nudge(-0.005)).pack(side="left")
-        e = ttk.Entry(rf, textvariable=self.release_var, width=7, justify="center")
-        e.pack(side="left", padx=2)
-        ttk.Button(rf, text="+", width=2, command=lambda: self._nudge(0.005)).pack(side="left")
-        e.bind("<Return>", lambda ev: self._apply())
-        ttk.Button(f, text="Save profile", command=self._save_profile).grid(row=1, column=2, **pad)
-
-        ttk.Label(f, text="Lag offset (ms)").grid(row=2, column=0, sticky="w", **pad)
-        self.offset_var = tk.StringVar(value=str(self.offset_ms))
-        o = ttk.Entry(f, textvariable=self.offset_var, width=8)
-        o.grid(row=2, column=1, sticky="w", **pad)
-        o.bind("<Return>", lambda ev: self._apply())
-        ttk.Button(f, text="Delete profile", command=self._delete_profile).grid(row=2, column=2, **pad)
-
-        ttk.Label(f, text="Shoot button").grid(row=3, column=0, sticky="w", **pad)
-        self.button_var = tk.StringVar(value=self.button)
-        b = ttk.Combobox(f, textvariable=self.button_var, values=list(BUTTONS), width=6, state="readonly")
-        b.grid(row=3, column=1, sticky="w", **pad)
-        b.bind("<<ComboboxSelected>>", lambda ev: self._apply())
-
-        self.sound_var = tk.BooleanVar(value=self.sound)
-        self.flash_var = tk.BooleanVar(value=self.flash_on)
-        ttk.Checkbutton(f, text="Sound", variable=self.sound_var, command=self._apply).grid(row=4, column=0, sticky="w", **pad)
-        ttk.Checkbutton(f, text="Flash", variable=self.flash_var, command=self._apply).grid(row=4, column=1, sticky="w", **pad)
-        ttk.Button(f, text="Test cue", command=self._test_cue).grid(row=4, column=2, **pad)
-
-        ttk.Separator(f).grid(row=5, column=0, columnspan=3, sticky="we", pady=6)
-        self.pad_label = ttk.Label(f, text="Controller: looking...")
-        self.pad_label.grid(row=6, column=0, columnspan=3, sticky="w", **pad)
-        self.last_label = ttk.Label(f, text="Last release: -", font=("Segoe UI", 11, "bold"))
-        self.last_label.grid(row=7, column=0, columnspan=3, sticky="w", **pad)
-        self.status = ttk.Label(f, text="", foreground="#b00")
-        self.status.grid(row=8, column=0, columnspan=3, sticky="w", **pad)
-        self.game_label = ttk.Label(f, text="Game window: looking...")
-        self.game_label.grid(row=9, column=0, columnspan=3, sticky="w", **pad)
-        ttk.Label(f, text="HOME shows / hides this panel", foreground="#666").grid(
-            row=10, column=0, columnspan=2, sticky="w", **pad)
-        ttk.Button(f, text="Quit", command=self._quit).grid(row=10, column=2, **pad)
-
-        # drag the panel by any empty area
-        f.bind("<ButtonPress-1>", self._drag_start)
-        f.bind("<B1-Motion>", self._drag_move)
-        self._dragged = False
-
-    # ---- overlay behaviour
-    def _drag_start(self, ev):
-        self._dx, self._dy = ev.x_root - self.winfo_x(), ev.y_root - self.winfo_y()
-
-    def _drag_move(self, ev):
-        self._dragged = True
-        self.geometry(f"+{ev.x_root - self._dx}+{ev.y_root - self._dy}")
-
-    def _place_panel(self):
-        if self.game_rect and not self._dragged:
-            left, top, _, _ = self.game_rect
-            self.geometry(f"+{left + 24}+{top + 48}")
-
-    def _track_game(self):
-        """Follow the game window: keep the cue bar and panel positioned on it."""
-        hwnd, rect = find_game_window()
-        if rect != self.game_rect or hwnd != self.game_hwnd:
-            self.game_hwnd, self.game_rect = hwnd, rect
-            if rect:
-                self.flash.place_on(rect)
-                self._place_panel()
-                self.game_label.config(text="Game window: attached")
-            else:
-                self.game_label.config(text="Game window: not found (using screen centre)")
-        self.after(500, self._track_game)
-
-    def toggle_panel(self):
-        if self.panel_visible:
-            self._apply()
-            self.withdraw()
-            self.panel_visible = False
-            if self.game_hwnd:  # hand focus back to the game
-                ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(self.game_hwnd))
+        # fill
+        hot = self.cue_at is not None and self.s.flash
+        fill = QRectF(bar.left(), bar.top(), max(bar.height(), frac * bar.width()), bar.height())
+        g = QLinearGradient(fill.topLeft(), fill.topRight())
+        if hot:
+            g.setColorAt(0, QColor("#1FB862"))
+            g.setColorAt(1, QColor(ACCENT))
         else:
-            self.deiconify()
-            self._place_panel()
-            self.lift()
-            self.attributes("-topmost", True)
-            self.focus_force()
-            self.panel_visible = True
+            g.setColorAt(0, QColor(255, 255, 255, 90))
+            g.setColorAt(1, QColor(255, 255, 255, 210))
+        clip = QPainterPath()
+        clip.addRoundedRect(bar, self.H / 2, self.H / 2)
+        p.setClipPath(clip)
+        p.setBrush(g)
+        p.drawRect(fill)
+        p.setClipping(False)
 
-    def _nudge(self, delta):
-        parsed = self._parse()
-        if parsed is None:
-            return
-        self.release_var.set(f"{max(0.05, parsed[0] + delta):.3f}".rstrip("0").rstrip("."))
-        self._apply()
+        # glow pulse at the cue
+        if hot and self.released is None:
+            a = max(0.0, 1 - (now - self.cue_at) / 0.25)
+            if a > 0:
+                p.setPen(QPen(QColor(43, 228, 122, int(200 * a)), 3))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(bar.adjusted(-4, -4, 4, 4), self.H / 2 + 4, self.H / 2 + 4)
 
-    # ---- actions
-    def _parse(self):
-        try:
-            t = float(self.release_var.get().replace(",", "."))
-            off = int(float(self.offset_var.get() or 0))
-        except ValueError:
-            self.status.config(text="Release time and offset must be numbers.", foreground="#b00")
-            return None
-        if not 0.05 <= t <= 2.0:
-            self.status.config(text="Release time should be between 0.05 and 2.0 s.", foreground="#b00")
-            return None
-        if not -300 <= off <= 300:
-            self.status.config(text="Offset should be between -300 and 300 ms.", foreground="#b00")
-            return None
-        self.status.config(text="")
-        return t, off
+        # target tick
+        tx = bar.left() + tgt * bar.width()
+        p.setPen(QPen(QColor(TEXT), 2))
+        p.drawLine(int(tx), int(bar.top() - 5), int(tx), int(bar.bottom() + 5))
 
-    def _apply(self):
-        parsed = self._parse()
-        if parsed is None:
-            return
-        self.target_s, self.offset_ms = parsed
-        self.cfg["profiles"][self.cfg["active"]] = self.target_s  # keep the active jumper in sync
-        self.button = self.button_var.get()
-        self.sound = self.sound_var.get()
-        self.flash_on = self.flash_var.get()
-        self.cfg.update(offset_ms=self.offset_ms, button=self.button,
-                        sound=self.sound, flash=self.flash_on)
+        # result
+        if self.released is not None:
+            diff = (self.released - self.s.target_s) * 1000
+            col = QColor(ACCENT if abs(diff) <= 15 else WARN if abs(diff) <= 40 else BAD)
+            rx = bar.left() + frac * bar.width()
+            p.setPen(QPen(col, 3))
+            p.drawLine(int(rx), int(bar.top() - 7), int(rx), int(bar.bottom() + 7))
+            word = "PERFECT" if abs(diff) <= 5 else ("LATE" if diff > 0 else "EARLY")
+            txt = f"{self.released:.3f}s   {word}" + ("" if word == "PERFECT" else f" {abs(diff):.0f} ms")
+            p.setFont(QFont(FONT, 11, QFont.DemiBold))
+            p.drawText(QRectF(bar.left(), bar.bottom() + 6, bar.width(), 22), Qt.AlignCenter, txt)
+        p.end()
+
+
+# --------------------------------------------------------------------------- panel
+QSS = f"""
+* {{ font-family: "{FONT}", "Segoe UI", sans-serif; color: {TEXT}; }}
+#card {{ background: rgba(14,16,22,232); border: 1px solid rgba(255,255,255,22); border-radius: 18px; }}
+QLabel#title {{ font-size: 12px; font-weight: 700; letter-spacing: 3px; color: {MUTED}; }}
+QLabel#big {{ font-size: 44px; font-weight: 600; }}
+QLabel#unit {{ font-size: 16px; color: {MUTED}; padding-bottom: 8px; }}
+QLabel#cap {{ font-size: 11px; font-weight: 600; letter-spacing: 1.5px; color: {MUTED}; }}
+QLabel#status {{ font-size: 12px; color: {MUTED}; }}
+QLabel#hint {{ font-size: 11px; color: #5D6574; }}
+QPushButton {{ background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,18);
+              border-radius: 10px; padding: 7px 12px; font-size: 13px; }}
+QPushButton:hover {{ background: rgba(255,255,255,30); }}
+QPushButton:pressed {{ background: rgba(255,255,255,8); }}
+QPushButton#round {{ border-radius: 20px; min-width: 40px; max-width: 40px; min-height: 40px; max-height: 40px;
+                    padding: 0; font-size: 20px; font-weight: 600; }}
+QPushButton#seg {{ border-radius: 8px; padding: 6px 0; min-width: 38px; font-weight: 600; }}
+QPushButton#seg:checked, QPushButton#pill:checked {{ background: {ACCENT}; color: #06140C; border-color: {ACCENT}; }}
+QPushButton#pill {{ border-radius: 10px; padding: 6px 14px; }}
+QPushButton#close {{ background: transparent; border: none; color: {MUTED}; font-size: 16px; padding: 2px 6px; }}
+QPushButton#close:hover {{ color: {TEXT}; }}
+QComboBox, QSpinBox {{ background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,20);
+              border-radius: 10px; padding: 6px 10px; font-size: 13px; }}
+QComboBox::drop-down {{ border: none; width: 22px; }}
+QComboBox QAbstractItemView {{ background: #161922; border: 1px solid #2A2F3A; selection-background-color: #1d3a2a; }}
+QSpinBox::up-button, QSpinBox::down-button {{ width: 0; }}
+"""
+
+
+def dot(color):
+    return f'<span style="color:{color}">●</span>'
+
+
+class Panel(QWidget):
+    def __init__(self, cfg, s, hud):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.cfg, self.s, self.hud = cfg, s, hud
+        self.game = None
+        self.dragged = False
+        self._drag = None
+        self.setStyleSheet(QSS)
+
+        card = QFrame(self, objectName="card")
+        card.setGraphicsEffect(QGraphicsDropShadowEffect(card, blurRadius=40, offset=QPoint(0, 10),
+                                                         color=QColor(0, 0, 0, 160)))
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 14, 20, 26)
+        outer.addWidget(card)
+        v = QVBoxLayout(card)
+        v.setContentsMargins(20, 16, 20, 16)
+        v.setSpacing(12)
+
+        # header
+        hdr = QHBoxLayout()
+        hdr.addWidget(QLabel("SHOT TIMER", objectName="title"))
+        hdr.addStretch()
+        self.pad_lbl = QLabel(objectName="status")
+        hdr.addWidget(self.pad_lbl)
+        x = QPushButton("✕", objectName="close", clicked=QApplication.quit)
+        x.setToolTip("Quit")
+        hdr.addWidget(x)
+        v.addLayout(hdr)
+
+        # big release time
+        big = QHBoxLayout()
+        big.addWidget(QPushButton("−", objectName="round", clicked=lambda: self.nudge(-0.005)))
+        big.addStretch()
+        self.big = QLabel(objectName="big")
+        big.addWidget(self.big)
+        big.addWidget(QLabel("s", objectName="unit"), 0, Qt.AlignBottom)
+        big.addStretch()
+        big.addWidget(QPushButton("+", objectName="round", clicked=lambda: self.nudge(0.005)))
+        v.addLayout(big)
+        self.last = QLabel("Take a shot to see your release", objectName="status", alignment=Qt.AlignCenter)
+        v.addWidget(self.last)
+        v.addWidget(self._sep())
+
+        # jumper profiles
+        v.addWidget(QLabel("JUMPER", objectName="cap"))
+        row = QHBoxLayout()
+        self.prof = QComboBox(editable=True)
+        self.prof.addItems(list(cfg["profiles"]))
+        self.prof.setCurrentText(cfg["active"])
+        self.prof.activated.connect(self.select_profile)
+        row.addWidget(self.prof, 1)
+        row.addWidget(QPushButton("Save", clicked=self.save_profile))
+        row.addWidget(QPushButton("Delete", clicked=self.delete_profile))
+        v.addLayout(row)
+
+        # shoot button
+        v.addWidget(QLabel("SHOOT BUTTON", objectName="cap"))
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.btn_group = QButtonGroup(self)
+        for name in BUTTONS:
+            b = QPushButton(name, objectName="seg", checkable=True)
+            b.setChecked(name == s.button)
+            self.btn_group.addButton(b)
+            row.addWidget(b)
+        self.btn_group.buttonClicked.connect(lambda b: self.set_attr("button", b.text()))
+        v.addLayout(row)
+
+        # offset + cue toggles
+        row = QHBoxLayout()
+        col = QVBoxLayout()
+        col.addWidget(QLabel("LAG OFFSET", objectName="cap"))
+        self.off = QSpinBox(minimum=-300, maximum=300, suffix=" ms", value=s.offset_ms)
+        self.off.valueChanged.connect(lambda val: self.set_attr("offset_ms", val))
+        col.addWidget(self.off)
+        row.addLayout(col)
+        row.addSpacing(10)
+        col = QVBoxLayout()
+        col.addWidget(QLabel("CUE", objectName="cap"))
+        tg = QHBoxLayout()
+        for key, label in (("sound", "Sound"), ("flash", "Flash")):
+            b = QPushButton(label, objectName="pill", checkable=True)
+            b.setChecked(getattr(s, key))
+            b.toggled.connect(lambda on, k=key: self.set_attr(k, on))
+            tg.addWidget(b)
+        tg.addWidget(QPushButton("Test", objectName="pill", clicked=self.test_cue))
+        col.addLayout(tg)
+        row.addLayout(col)
+        v.addLayout(row)
+        v.addWidget(self._sep())
+
+        # game window
+        v.addWidget(QLabel("GAME WINDOW", objectName="cap"))
+        row = QHBoxLayout()
+        self.win = QComboBox()
+        self.win.activated.connect(self.pick_window)
+        row.addWidget(self.win, 1)
+        ref = QPushButton("↻", clicked=self.refresh_windows)
+        ref.setToolTip("Refresh window list")
+        row.addWidget(ref)
+        v.addLayout(row)
+        self.game_lbl = QLabel(objectName="status")
+        self.game_lbl.setWordWrap(True)
+        v.addWidget(self.game_lbl)
+        v.addWidget(QLabel("HOME  show / hide   ·   drag to move", objectName="hint", alignment=Qt.AlignCenter))
+
+        self.setFixedWidth(420)
+        self.refresh_windows()
+        self.show_value()
+        self.set_pad(None)
+
+    @staticmethod
+    def _sep():
+        f = QFrame()
+        f.setFixedHeight(1)
+        f.setStyleSheet("background: rgba(255,255,255,18);")
+        return f
+
+    # settings
+    def show_value(self):
+        self.big.setText(f"{self.s.target_s:.3f}")
+
+    def set_attr(self, key, val):
+        setattr(self.s, key, val)
+        self.cfg[key] = val
         save_config(self.cfg)
 
-    def _save_profile(self):
-        parsed = self._parse()
-        if parsed is None:
-            return
-        name = self.profile_var.get().strip() or "Default"
-        self.cfg["profiles"][name] = parsed[0]
-        self.cfg["active"] = name
-        self.profile_box.config(values=list(self.cfg["profiles"]))
-        self._apply()
-        self.status.config(text=f"Saved '{name}' = {parsed[0]} s", foreground="#080")
+    def nudge(self, d):
+        self.s.target_s = round(min(2.0, max(0.05, self.s.target_s + d)), 3)
+        self.cfg["profiles"][self.cfg["active"]] = self.s.target_s
+        save_config(self.cfg)
+        self.show_value()
 
-    def _delete_profile(self):
-        name = self.profile_var.get().strip()
-        if name in self.cfg["profiles"] and len(self.cfg["profiles"]) > 1:
-            del self.cfg["profiles"][name]
-            self.cfg["active"] = next(iter(self.cfg["profiles"]))
-            self.profile_var.set(self.cfg["active"])
-            self.profile_box.config(values=list(self.cfg["profiles"]))
-            self._select_profile()
-
-    def _select_profile(self):
-        name = self.profile_var.get()
+    def select_profile(self, *_):
+        name = self.prof.currentText()
         if name in self.cfg["profiles"]:
             self.cfg["active"] = name
-            self.release_var.set(str(self.cfg["profiles"][name]))
-            self._apply()
+            self.s.target_s = self.cfg["profiles"][name]
+            save_config(self.cfg)
+            self.show_value()
 
-    def _test_cue(self):
-        if self.sound_var.get():
-            play_click()
-        if self.flash_var.get():
-            self.flash.show()
+    def save_profile(self):
+        name = self.prof.currentText().strip() or "Default"
+        self.cfg["profiles"][name] = self.s.target_s
+        self.cfg["active"] = name
+        if self.prof.findText(name) < 0:
+            self.prof.addItem(name)
+        save_config(self.cfg)
 
-    # ---- events from the timing thread
-    def _pump(self):
+    def delete_profile(self):
+        name = self.prof.currentText()
+        if name in self.cfg["profiles"] and len(self.cfg["profiles"]) > 1:
+            del self.cfg["profiles"][name]
+            self.prof.removeItem(self.prof.findText(name))
+            self.prof.setCurrentIndex(0)
+            self.select_profile()
+
+    def test_cue(self):
+        """Play a demo of the meter: fill, cue, and a perfect release."""
+        t = time.perf_counter()
+        self.hud.on_press(t)
+        ms = int(self.s.target_s * 1000)
+
+        def cue():
+            if self.s.sound:
+                play_click()
+            self.hud.on_cue(time.perf_counter())
+        QTimer.singleShot(ms, cue)
+        QTimer.singleShot(ms + 1, lambda: self.hud.on_release(self.s.target_s))
+
+    # status
+    def set_pad(self, idx):
+        if XINPUT is None and not PREVIEW:
+            self.pad_lbl.setText(f"{dot(BAD)} XInput missing")
+        elif idx is None and not PREVIEW:
+            self.pad_lbl.setText(f"{dot(WARN)} No controller")
+        else:
+            self.pad_lbl.setText(f"{dot(ACCENT)} Controller")
+
+    def show_result(self, dur):
+        diff = (dur - self.s.target_s) * 1000
+        col = ACCENT if abs(diff) <= 15 else WARN if abs(diff) <= 40 else BAD
+        word = "late" if diff > 0 else "early"
+        self.last.setText(f'Last: <b style="color:{col}">{dur:.3f}s</b>  ({abs(diff):.0f} ms {word})')
+
+    # game window
+    def refresh_windows(self):
+        cur = self.cfg.get("window_exe", "")
+        self.win.clear()
+        self.win.addItem("Auto-detect  (NBA2K27.exe)", "")
+        seen = set()
+        for w in sorted(list_windows(), key=lambda w: w["exe"].lower()):
+            if w["exe"] and w["exe"].lower() not in seen:
+                seen.add(w["exe"].lower())
+                label = f'{w["exe"]}  ·  {w["title"][:28]}' if w["title"] else w["exe"]
+                self.win.addItem(label, w["exe"])
+        i = self.win.findData(cur)
+        if i < 0 and cur:
+            self.win.addItem(f"{cur}  (not running)", cur)
+            i = self.win.count() - 1
+        self.win.setCurrentIndex(max(i, 0))
+
+    def pick_window(self, i):
+        self.cfg["window_exe"] = self.win.itemData(i) or ""
+        save_config(self.cfg)
+        self.dragged = False
+        self.track()
+
+    def track(self):
+        g = find_game(self.cfg.get("window_exe", "")) if IS_WIN else None
+        self.game = g
+        if g:
+            self.hud.place(g["rect"])
+            name = g["exe"] or g["title"]
+            self.game_lbl.setText(f'{dot(ACCENT)} Attached to {name}  ·  {g["rect"][2]}×{g["rect"][3]}')
+        else:
+            scr = QGuiApplication.primaryScreen().geometry()
+            self.hud.place((scr.x(), scr.y(), scr.width(), scr.height()))
+            want = self.cfg.get("window_exe") or "NBA2K27.exe"
+            self.game_lbl.setText(f"{dot(WARN)} {want} not found. Start the game, or pick its window above.")
+        if not self.dragged and self.isVisible() and self._drag is None:
+            self.move_to_game()
+
+    def move_to_game(self):
+        if self.game:
+            x, y, _, _ = self.game["rect"]
+            self.move(x + 24, y + 24)
+
+    def toggle(self):
+        if self.isVisible():
+            self.hide()
+            if IS_WIN and self.game:
+                user32.SetForegroundWindow(self.game["hwnd"])
+        else:
+            self.refresh_windows()
+            self.move_to_game()
+            self.show()
+            self.raise_()
+            self.activateWindow()
+
+    # dragging
+    def mousePressEvent(self, e):
+        self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None:
+            self.dragged = True
+            self.move(e.globalPosition().toPoint() - self._drag)
+
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+
+
+# --------------------------------------------------------------------------- app
+def main():
+    if not IS_WIN and not PREVIEW:
+        sys.exit("Shot Timer runs on Windows.")
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    cfg = load_config()
+    s = Settings(cfg)
+    hud = Hud(s)
+    hud.meter_y = cfg.get("meter_y", 0.62)
+    panel = Panel(cfg, s, hud)
+    timer = Timer(s)
+
+    def pump():
         try:
             while True:
-                kind, val = self.timer.events.get_nowait()
+                kind, val = timer.events.get_nowait()
                 if kind == "toggle":
-                    self.toggle_panel()
-                elif kind == "cue" and self.flash_on:
-                    self.flash.show()
-                elif kind == "release":
-                    diff_ms = (val - self.target_s) * 1000
-                    word = "late" if diff_ms > 0 else "early"
-                    color = "#080" if abs(diff_ms) <= 15 else ("#b60" if abs(diff_ms) <= 40 else "#b00")
-                    self.last_label.config(
-                        text=f"Last release: {val:.3f} s  ({abs(diff_ms):.0f} ms {word})", foreground=color)
+                    panel.toggle()
                 elif kind == "pad":
-                    if XINPUT is None:
-                        self.pad_label.config(text="Controller: XInput not available on this PC")
-                    elif val is None:
-                        self.pad_label.config(text="Controller: none found (plug one in)")
-                    else:
-                        self.pad_label.config(text=f"Controller: connected (slot {val + 1})")
+                    panel.set_pad(val)
+                elif kind == "press":
+                    hud.on_press(val)
+                elif kind == "cue":
+                    hud.on_cue(val)
+                elif kind == "release":
+                    hud.on_release(val)
+                    panel.show_result(val)
         except queue.Empty:
             pass
-        self.after(4, self._pump)
 
-    def _quit(self):
-        self.timer.running = False
-        self._apply()
-        self.destroy()
+    QTimer(app, interval=4, timeout=pump).start()
+    QTimer(app, interval=750, timeout=panel.track).start()
+    hud.show()
+    panel.show()
+    panel.track()
+    if PREVIEW:
+        return preview(app, panel, hud)
+    timer.start()
+    app.aboutToQuit.connect(lambda: (setattr(timer, "running", False), save_config(cfg)))
+    sys.exit(app.exec())
+
+
+def preview(app, panel, hud):
+    """Save screenshots of the panel and the meter (design review only)."""
+    out = PREVIEW
+    panel.show_result(0.428)
+    hud.place((0, 0, 700, 200))
+    hud.meter_y = 0.3
+    t = time.perf_counter()
+    hud.on_press(t - 0.428)
+    hud.on_cue(t - 0.02)
+    hud.on_release(0.428)
+    app.processEvents()
+    panel.grab().save(os.path.join(out, "panel.png"))
+    hud.grab().save(os.path.join(out, "meter_result.png"))
+    hud.on_press(time.perf_counter() - 0.3)
+    app.processEvents()
+    hud.grab().save(os.path.join(out, "meter_filling.png"))
 
 
 if __name__ == "__main__":
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        pass
-    App().mainloop()
+    main()
