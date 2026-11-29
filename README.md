@@ -27,6 +27,7 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 2. Install **[HidHide](https://github.com/nefarius/HidHide/releases)** (strongly recommended). Hide your physical Xbox controller from the game / Xbox Remote Play client, and whitelist `ShotTimer.exe` so it can still read the pad.
 3. Start Shot Timer **before** the game or Remote Play session, turn **Xbox Macro** (or Auto-Release) ON, then hold shoot — at your timer the virtual pad releases shoot even if your finger is still down.
 4. Without HidHide, the game may see both pads and ignore the virtual release.
+5. **Steam:** After enabling HidHide cloak, fully restart Steam + NBA 2K27. In Steam → NBA 2K27 → Properties → Controller, set **Disable Steam Input** so Steam does not keep feeding the physical pad into the game.
 
 ## Settings
 - **Release time**: the big number (live cue target after animation speed). **−** / **+** step the base release by 0.005 s.

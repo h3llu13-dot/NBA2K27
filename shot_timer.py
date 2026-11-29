@@ -390,11 +390,83 @@ class PadFeeder:
             except Exception:
                 pass
 
-    def force_release_shoot(self):
+    def force_release_shoot(self, shoot_button="X"):
+        """Arm suppress and immediately push several cleared reports so the game sees KEY-up."""
         self.suppress_shoot = True
+        self._push_suppressed(shoot_button, bursts=24)
 
     def clear_suppress(self):
         self.suppress_shoot = False
+
+    def _write_report_locked(self, pad, shoot_button, force_clear_shoot=False):
+        """Write one virtual report from a physical pad sample. Caller holds lock."""
+        mask = BUTTONS.get(shoot_button, 0x4000)
+        buttons = pad.wButtons
+        if force_clear_shoot or self.suppress_shoot:
+            buttons &= ~mask
+        report = self.gamepad.report
+        report.wButtons = buttons
+        report.bLeftTrigger = pad.bLeftTrigger
+        report.bRightTrigger = pad.bRightTrigger
+        report.sThumbLX = pad.sThumbLX
+        report.sThumbLY = pad.sThumbLY
+        report.sThumbRX = pad.sThumbRX
+        report.sThumbRY = pad.sThumbRY
+        # Also clear via vgamepad helper when available (some hosts honor this path better).
+        try:
+            import vgamepad as vg
+            btn_map = {
+                "X": vg.XUSB_BUTTON.XUSB_GAMEPAD_X,
+                "A": vg.XUSB_BUTTON.XUSB_GAMEPAD_A,
+                "B": vg.XUSB_BUTTON.XUSB_GAMEPAD_B,
+                "Y": vg.XUSB_BUTTON.XUSB_GAMEPAD_Y,
+                "LB": vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_SHOULDER,
+                "RB": vg.XUSB_BUTTON.XUSB_GAMEPAD_RIGHT_SHOULDER,
+            }
+            vg_btn = btn_map.get(shoot_button)
+            if vg_btn is not None and (force_clear_shoot or self.suppress_shoot):
+                self.gamepad.release_button(button=vg_btn)
+        except Exception:
+            pass
+        self.gamepad.update()
+        return buttons
+
+    def _push_suppressed(self, shoot_button, bursts=12):
+        """Burst-clear shoot on the virtual pad (open-loop release)."""
+        with self._lock:
+            if self.gamepad is None:
+                return
+            idx, pad = read_pad_state(self.virtual_slots)
+            if pad is None:
+                # No physical sample — still clear shoot on whatever last report was.
+                try:
+                    import vgamepad as vg
+                    btn_map = {
+                        "X": vg.XUSB_BUTTON.XUSB_GAMEPAD_X,
+                        "A": vg.XUSB_BUTTON.XUSB_GAMEPAD_A,
+                        "B": vg.XUSB_BUTTON.XUSB_GAMEPAD_B,
+                        "Y": vg.XUSB_BUTTON.XUSB_GAMEPAD_Y,
+                        "LB": vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_SHOULDER,
+                        "RB": vg.XUSB_BUTTON.XUSB_GAMEPAD_RIGHT_SHOULDER,
+                    }
+                    vg_btn = btn_map.get(shoot_button, vg.XUSB_BUTTON.XUSB_GAMEPAD_X)
+                    for _ in range(bursts):
+                        self.gamepad.release_button(button=vg_btn)
+                        self.gamepad.update()
+                except Exception:
+                    pass
+                return
+            for _ in range(bursts):
+                try:
+                    self._write_report_locked(pad, shoot_button, force_clear_shoot=True)
+                except Exception as e:
+                    self.status = "error"
+                    self.detail = f"Release burst failed: {e}"[:90]
+                    return
+            self.status = "mirroring"
+            self.detail = f"Mirroring pad #{idx} → ViGEm · shoot suppressed (burst)"
+            if steam_running():
+                self.detail += " · disable Steam Input if shot stays held"
 
     def tick(self, shoot_button):
         """Mirror physical → virtual once. Call from the timer thread while wanted."""
@@ -417,21 +489,8 @@ class PadFeeder:
                     pass
                 return None, 0
             self.physical_index = idx
-            mask = BUTTONS.get(shoot_button, 0x4000)
-            buttons = pad.wButtons
-            if self.suppress_shoot:
-                buttons &= ~mask
             try:
-                # Direct report write — matches XInput layout; works even if vgamepad helpers differ.
-                report = self.gamepad.report
-                report.wButtons = buttons
-                report.bLeftTrigger = pad.bLeftTrigger
-                report.bRightTrigger = pad.bRightTrigger
-                report.sThumbLX = pad.sThumbLX
-                report.sThumbLY = pad.sThumbLY
-                report.sThumbRX = pad.sThumbRX
-                report.sThumbRY = pad.sThumbRY
-                self.gamepad.update()
+                buttons = self._write_report_locked(pad, shoot_button)
             except Exception as e:
                 self.status = "error"
                 self.detail = f"Feeder update failed: {e}"[:90]
@@ -439,12 +498,22 @@ class PadFeeder:
             self.status = "mirroring"
             extra = " · shoot suppressed" if self.suppress_shoot else ""
             rp = " · Remote Play" if remote_play_running() else ""
-            self.detail = f"Mirroring pad #{idx} → ViGEm{extra}{rp}"
-            return idx, pad.wButtons
+            st = " · Steam: turn off Steam Input for 2K if release fails" if steam_running() else ""
+            self.detail = f"Mirroring pad #{idx} → ViGEm{extra}{rp}{st}"
+            return idx, buttons
 
     def snapshot(self):
         with self._lock:
             return self.status, self.detail, self.active, hidhide_present()
+
+
+def steam_running():
+    if not IS_WIN:
+        return False
+    for name in process_names().values():
+        if name.lower() in ("steam.exe", "steamservice.exe"):
+            return True
+    return False
 
 
 # Shared feeder used by Auto-Release and Xbox Macro.
@@ -748,44 +817,69 @@ def sample_green_ratio(hwnd, rect=None):
 
 
 class MeterCue:
-    """Optional on-screen meter watch (pixels only). Not OCR yet; no process memory."""
+    """Optional on-screen meter watch (pixels only). Samples on a side thread so the
+    open-loop timer is never blocked by PrintWindow. No process memory."""
 
     def __init__(self):
         self.baseline = -1.0
         self.hits = 0
         self.detail = "meter idle"
-        self.last_sample = 0.0
+        self._lock = threading.Lock()
+        self._ratio = 0.0
+        self._err = ""
+        self._armed = False
+        self._want = False
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="meter-cue")
+        self._thread.start()
 
     def reset(self):
-        self.baseline = -1.0
-        self.hits = 0
-        self.detail = "meter armed"
-        self.last_sample = 0.0
+        with self._lock:
+            self.baseline = -1.0
+            self.hits = 0
+            self.detail = "meter armed"
+            self._armed = True
+            self._want = True
 
-    def poll(self, now):
-        """Return True when timing-green rises vs baseline for two samples (~green window)."""
-        hwnd = GAME_TARGET.get("hwnd")
-        if not hwnd:
-            self.detail = "no game window"
-            return False
-        if now - self.last_sample < 1 / 45:
-            return False
-        self.last_sample = now
-        ratio, err = sample_green_ratio(hwnd)
-        if err:
-            self.detail = err
-            return False
-        if self.baseline < 0:
-            self.baseline = ratio
-            self.detail = f"baseline {ratio:.3f}"
-            return False
-        thresh = max(self.baseline + 0.012, 0.010)
-        if ratio >= thresh:
-            self.hits += 1
-        else:
-            self.hits = max(0, self.hits - 1)
-        self.detail = f"green={ratio:.3f} base={self.baseline:.3f} hits={self.hits}"
-        return self.hits >= 2
+    def stop_watch(self):
+        with self._lock:
+            self._want = False
+
+    def _loop(self):
+        while True:
+            with self._lock:
+                want = self._want
+                hwnd = GAME_TARGET.get("hwnd")
+            if not want or not hwnd:
+                time.sleep(0.05)
+                continue
+            t0 = time.perf_counter()
+            ratio, err = sample_green_ratio(hwnd)
+            with self._lock:
+                self._ratio, self._err = ratio, err
+                if not self._armed:
+                    pass
+                elif err:
+                    self.detail = err
+                elif self.baseline < 0:
+                    self.baseline = ratio
+                    self.detail = f"baseline {ratio:.3f}"
+                else:
+                    thresh = max(self.baseline + 0.012, 0.010)
+                    if ratio >= thresh:
+                        self.hits += 1
+                    else:
+                        self.hits = max(0, self.hits - 1)
+                    self.detail = f"green={ratio:.3f} base={self.baseline:.3f} hits={self.hits}"
+            # ~30 Hz max — never starve the timer thread.
+            time.sleep(max(0.01, 0.033 - (time.perf_counter() - t0)))
+
+    def poll(self, now=None):
+        """Non-blocking: True when timing-green rose vs baseline for two samples."""
+        with self._lock:
+            self._want = True
+            if self._err and self.baseline < 0:
+                self.detail = self._err
+            return self._armed and self.hits >= 2 and not self._err
 
 
 class AdaptiveLearner:
@@ -875,11 +969,13 @@ class Timer(threading.Thread):
 
     def _fire_cue(self, t0, now, source):
         """Shared cue path for timer / meter. Returns (fired, auto_done)."""
+        METER_CUE.stop_watch()  # never let capture steal cycles after cue
         if self.s.sound:
             play_click()
         auto_done = False
         if self.s.wants_auto():
-            FEEDER.force_release_shoot()
+            # Priority #1: clear shoot on ViGEm immediately (burst), then keep suppressing.
+            FEEDER.force_release_shoot(self.s.button)
             FEEDER.tick(self.s.button)
             send_key_up(KEYBOARD_SHOOT_KEYS.get(self.s.keyboard_shoot, 0))
             auto_done = True
@@ -888,11 +984,12 @@ class Timer(threading.Thread):
             debug_log(
                 f"CUE {source} elapsed={elapsed_ms:.1f}ms button={self.s.button} "
                 f"mode={self.s.cue_mode} suppress=1 feeder={st}/{detail!r} "
-                f"active={active} hidhide={hh}"
+                f"active={active} hidhide={hh} steam={steam_running()}"
             )
             self.events.put(("cue", now))
             self.events.put(("release", (now - t0, source)))
         else:
+            # HUD-only cue still records a result when the finger later lifts; flash now.
             self.events.put(("cue", now))
         return True, auto_done
 
@@ -954,31 +1051,34 @@ class Timer(threading.Thread):
                     if not shown and self.s.enabled and now - t0 >= self.s.hold_ms / 1000:
                         shown = True
                         self.events.put(("press", t0))
-                    # Optional pixel meter watch (no game memory).
-                    meter_hit = False
-                    if not fired and self.s.uses_meter_cue():
-                        meter_hit = METER_CUE.poll(now)
-                    # Open-loop timer cue.
+                    # Open-loop timer FIRST (never blocked by meter capture — meter is async).
                     timer_due = False
                     if self.s.uses_timer_cue():
                         timer_due = now - t0 >= self.s.target_s - self.s.offset_ms / 1000
+                    meter_hit = False
+                    if not fired and self.s.uses_meter_cue():
+                        meter_hit = METER_CUE.poll(now)  # non-blocking read of side-thread sample
                     # Fire when selected source(s) say so. Auto path need not wait for HUD shown.
                     should = False
-                    if not fired:
-                        if self.s.cue_mode == "timer" and timer_due and (shown or self.s.wants_auto()):
+                    if not fired and (shown or self.s.wants_auto()):
+                        if self.s.cue_mode == "timer" and timer_due:
                             should, cue_source = True, "timer"
-                        elif self.s.cue_mode == "meter" and meter_hit and (shown or self.s.wants_auto()):
+                        elif self.s.cue_mode == "meter" and meter_hit:
                             should, cue_source = True, "meter"
-                        elif self.s.cue_mode == "both" and (shown or self.s.wants_auto()):
-                            if meter_hit:
-                                should, cue_source = True, "meter"
-                            elif timer_due:
+                        elif self.s.cue_mode == "both":
+                            # Prefer timer on time — reliable open-loop; meter can only fire early.
+                            if timer_due:
                                 should, cue_source = True, "timer"
+                            elif meter_hit:
+                                should, cue_source = True, "meter"
                     if should:
                         if not shown:
                             shown = True
                             self.events.put(("press", t0))
                         fired, auto_done = self._fire_cue(t0, now, cue_source)
+                    elif auto_done and self.s.wants_auto():
+                        # Keep pushing cleared shoot while finger still down.
+                        FEEDER.tick(self.s.button)
                 elif held and not down:
                     if self.s.wants_auto() or self.s.uses_meter_cue():
                         debug_log(
@@ -986,6 +1086,7 @@ class Timer(threading.Thread):
                             f"auto_done={auto_done} meter={METER_CUE.detail}"
                         )
                     held = False
+                    METER_CUE.stop_watch()
                     FEEDER.clear_suppress()
                     if shown and not auto_done:
                         self.events.put(("release", (now - t0, "manual")))
@@ -1906,12 +2007,18 @@ class XboxMacroBar(QWidget):
         self.status = QLabel(objectName="status")
         self.status.setWordWrap(True)
         v.addWidget(self.status)
+        self.last = QLabel("Last: —", objectName="status")
+        self.last.setWordWrap(True)
+        v.addWidget(self.last)
         v.addWidget(QLabel("Hold shoot (X) → auto-releases at the timer via ViGEm. "
-                           "Hide the physical pad with HidHide for Remote Play / PC.",
+                           "HidHide ON + disable Steam Input for NBA 2K27 if shot stays held.",
                            objectName="hint", alignment=Qt.AlignCenter))
 
         self.apply_theme()
         self.sync()
+
+    def set_last(self, html):
+        self.last.setText(html or "Last: —")
 
     def apply_theme(self):
         self.setStyleSheet(build_qss(self.t))
@@ -2077,6 +2184,7 @@ def main(argv=None):
                         dur, source = val, "hud"
                     hud.on_release(dur)
                     panel.show_result(dur, source=source)
+                    macro.set_last(panel.last.text())
         except queue.Empty:
             pass
 
