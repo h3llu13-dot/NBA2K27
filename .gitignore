@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
 shot_timer_config.json
+shot_timer_debug.log
 .venv/
 _smoke_preview/

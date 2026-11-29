@@ -56,6 +56,19 @@ if IS_WIN:
 
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 CONFIG_PATH = os.path.join(APP_DIR, "shot_timer_config.json")
+DEBUG_LOG_PATH = os.path.join(APP_DIR, "shot_timer_debug.log")
+DEBUG_LOG = os.environ.get("SHOT_TIMER_DEBUG", "").strip() not in ("", "0", "false", "False")
+
+
+def debug_log(msg):
+    """Append one diagnostic line (hold/cue/feeder). Enabled via SHOT_TIMER_DEBUG=1 or when Auto/Macro is on."""
+    if not DEBUG_LOG and not getattr(debug_log, "_force", False):
+        return
+    try:
+        with open(DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
 
 # --------------------------------------------------------------------------- palette
 WARN = "#FFB547"
@@ -692,11 +705,25 @@ class Timer(threading.Thread):
                 if down and not held:
                     held, t0, fired, shown, auto_done = True, now, False, False, False
                     FEEDER.clear_suppress()
+                    if self.s.wants_auto():
+                        debug_log._force = True
+                        st, detail, active, hh = FEEDER.snapshot()
+                        debug_log(
+                            f"HOLD start button={self.s.button} target={self.s.target_s:.3f}s "
+                            f"hold_ms={self.s.hold_ms} feeder={st}/{detail!r} active={active} hidhide={hh}"
+                        )
                 elif held and down:
+                    # Meter tap-filter: wait hold_ms before showing HUD (steals/passes).
                     if not shown and self.s.enabled and now - t0 >= self.s.hold_ms / 1000:
                         shown = True
                         self.events.put(("press", t0))
-                    if shown and not fired and now - t0 >= self.s.target_s - self.s.offset_ms / 1000:
+                    # Cue / auto-release at target time. Must NOT require `shown` — otherwise
+                    # target < hold_ms (e.g. 0.100s with 120ms tap filter) never fires on time.
+                    due = now - t0 >= self.s.target_s - self.s.offset_ms / 1000
+                    if not fired and due and (shown or self.s.wants_auto()):
+                        if not shown:
+                            shown = True
+                            self.events.put(("press", t0))
                         fired = True
                         if self.s.sound:
                             play_click()
@@ -705,11 +732,19 @@ class Timer(threading.Thread):
                             FEEDER.tick(self.s.button)  # push suppressed report immediately
                             send_key_up(KEYBOARD_SHOOT_KEYS.get(self.s.keyboard_shoot, 0))
                             auto_done = True
+                            elapsed_ms = (now - t0) * 1000
+                            st, detail, active, hh = FEEDER.snapshot()
+                            debug_log(
+                                f"CUE auto-release elapsed={elapsed_ms:.1f}ms button={self.s.button} "
+                                f"suppress=1 feeder={st}/{detail!r} active={active} hidhide={hh}"
+                            )
                             self.events.put(("cue", now))
                             self.events.put(("release", now - t0))
                         else:
                             self.events.put(("cue", now))
                 elif held and not down:
+                    if self.s.wants_auto() and held:
+                        debug_log(f"HOLD end elapsed={(now - t0)*1000:.1f}ms fired={fired} auto_done={auto_done}")
                     held = False
                     FEEDER.clear_suppress()
                     if shown and not auto_done:
