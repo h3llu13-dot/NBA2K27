@@ -2093,12 +2093,13 @@ class XboxMacroBar(QWidget):
             bits.append(f"{dot(col)} Feeder: {detail or st}")
             bits.append(f"{dot(self.t['accent'] if hh else WARN)} HidHide: "
                         + ("found" if hh else "not found — install for reliable pad hide"))
-            # Dual-pad warning: if physical still reaches the game, ViGEm clear cannot finish the shot.
+            # Whitelisted Macro always sees physical+ViGEm when cloak works; that is expected.
+            # Warn only when HidHide is missing (game would also see both) or no pad at all.
             pads = connected_pad_slots()
-            if len(pads) >= 2 and FEEDER.active:
+            if len(pads) >= 2 and FEEDER.active and not hh:
                 bits.append(
                     f"{dot(BAD)} Dual pad ({len(pads)} XInput) — game likely still sees physical X. "
-                    f"Reboot PC after HidHide, keep Steam Input OFF, restart NBA2K27."
+                    f"Install/enable HidHide cloak, keep Steam Input OFF, restart NBA2K27."
                 )
             elif not pads:
                 bits.append(f"{dot(WARN)} No pad visible — plug in controller (reboot if Device Manager says pending).")
