@@ -5,7 +5,7 @@ A practice aid for jump-shot timing. Set your release time (say 0.410 s). When y
 ![Panel](docs/panel.png) ![Theme editor](docs/theme.png)
 ![Meter](docs/meter.png)
 
-It reads your controller and the HOME key only. It does not read game memory, inject into the game, or press buttons for you.
+It does not read game memory or inject into the game process. By default it only reads your controller and the HOME / END keys. Optional **Auto-Release** (off by default) can send a keyboard key-up at your release time when shoot is also bound to a keyboard key — it cannot release a physical gamepad button.
 
 ## Download
 Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/NBA2K27/releases/tag/latest) and double-click it. Windows SmartScreen may warn because the exe isn't signed: click "More info" then "Run anyway". Every push to `main` rebuilds it.
@@ -20,11 +20,14 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 - **HOME** shows and hides the panel. Hiding hands focus back to the game. Drag the panel to move it.
 
 ## Settings
-- **Release time**: the big number. **−** / **+** step it by 0.005 s.
+- **Release time**: the big number (live cue target after animation speed). **−** / **+** step the base release by 0.005 s.
+- **Archetype**: Custom, Catch & Shoot (0.35s), Tall Forward (0.45s), or Medium Wing (0.40s). Presets set the base release; nudging switches back to Custom.
+- **Animation speed**: multiplies base release (100% = as set). Use this to match jumper animation speed.
 - **Shoot button**: X (2K default on Xbox), A, B, Y, RB or LB. PlayStation pads work through Steam Input or DS4Windows.
 - **Tap filter** (default 120 ms): the meter only appears once the shoot button is held this long, so quick taps like steals or passes don't trigger it. Timing still counts from the moment you pressed.
 - **Lag offset**: fires the cue earlier by this many ms to make up for sound or display delay.
 - **Sound / Flash**: which cues to use. **Test** plays a demo.
+- **Auto-Release** (off by default): at the cue, sends a keyboard KEYUP for **KB SHOOT**. Bind that same key to shoot in-game if you use this. Does not release a physical pad button. May violate game ToS — intended for practice.
 - Meter result colours: green within 15 ms, orange within 40 ms, red beyond.
 
 ## Theme editor

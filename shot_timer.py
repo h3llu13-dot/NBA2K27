@@ -8,8 +8,11 @@ After the shot it shows how early or late you let go.
 
 How it sits on the game: a borderless, click-through, always-on-top layer sized to
 the game window. It finds the game by its process name (NBA2K27.exe) or a window you pick.
-It only READS your controller and the HOME key. It never reads or writes game memory,
-never injects into the game, and never presses or releases a button for you.
+It does not read or write game memory and does not inject into the game process.
+
+By default it only READS your controller and the HOME / END keys. Optional Auto-Release
+(off by default) can send a keyboard key-up at your release time for practice when shoot
+is bound to a keyboard key. It cannot release a physical gamepad button.
 
 HOME shows / hides the settings panel.
 """
@@ -55,6 +58,25 @@ BAD = "#FF5A5F"
 FONT = "Segoe UI Variable Display" if IS_WIN else "DejaVu Sans"
 
 # --------------------------------------------------------------------------- config
+# Archetype presets (catch-and-shoot style bases from overlay sources).
+ARCHETYPES = {
+    "custom": None,                 # keep whatever release the user set
+    "catch_and_shoot": 0.35,        # short guard / quick release
+    "tall_forward": 0.45,
+    "medium_wing": 0.40,
+}
+ARCHETYPE_LABELS = [
+    ("custom", "Custom"),
+    ("catch_and_shoot", "Catch & Shoot (0.35s)"),
+    ("tall_forward", "Tall Forward (0.45s)"),
+    ("medium_wing", "Medium Wing (0.40s)"),
+]
+# Keyboard VK codes for optional Auto-Release key-up (letters / common keys).
+KEYBOARD_SHOOT_KEYS = {
+    "X": 0x58, "A": 0x41, "B": 0x42, "Y": 0x59, "Z": 0x5A,
+    "SPACE": 0x20, "SHIFT": 0x10, "CTRL": 0x11,
+}
+
 DEFAULT_CONFIG = {
     "release": 0.41,
     "button": "X",
@@ -64,6 +86,10 @@ DEFAULT_CONFIG = {
     "window_exe": "",          # "" = auto-detect NBA 2K27
     "hold_ms": 120,            # ignore taps shorter than this (steals, passes)
     "enabled": True,           # END turns the overlay on / off
+    "archetype": "custom",     # preset that can overwrite release
+    "animation_speed": 1.0,    # multiplies release for the live target
+    "auto_release": False,     # opt-in: SendInput key-up at cue (keyboard shoot)
+    "keyboard_shoot": "X",     # which keyboard key Auto-Release releases
     "theme": {},               # look of the panel and meter, see DEFAULT_THEME
 }
 
@@ -87,6 +113,15 @@ def load_config():
         cfg["release"] = 0.41
     if cfg["button"] not in BUTTONS:
         cfg["button"] = "X"
+    if cfg.get("archetype") not in ARCHETYPES:
+        cfg["archetype"] = "custom"
+    try:
+        cfg["animation_speed"] = min(2.0, max(0.5, float(cfg.get("animation_speed", 1.0))))
+    except (TypeError, ValueError):
+        cfg["animation_speed"] = 1.0
+    cfg["auto_release"] = bool(cfg.get("auto_release", False))
+    key = str(cfg.get("keyboard_shoot", "X")).upper()
+    cfg["keyboard_shoot"] = key if key in KEYBOARD_SHOOT_KEYS else "X"
     return cfg
 
 
@@ -134,6 +169,52 @@ def read_buttons():
         if XINPUT.XInputGetState(i, ctypes.byref(st)) == 0:
             return i, st.Gamepad.wButtons
     return None, 0
+
+
+# --------------------------------------------------------------------------- optional Auto-Release (keyboard SendInput)
+# Used only when auto_release is enabled: at the cue, send KEYUP for keyboard_shoot.
+# Cannot release a physical gamepad button; bind the same action to a keyboard key in-game.
+ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD), ("wParamH", wintypes.WORD)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+def send_key_up(vk):
+    """Release a virtual key via SendInput. No-op off Windows or on bad vk."""
+    if not IS_WIN or not vk:
+        return False
+    inp = INPUT(type=1)  # INPUT_KEYBOARD
+    inp.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0x0002, time=0, dwExtraInfo=0)  # KEYEVENTF_KEYUP
+    return user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)) == 1
+
+
+def effective_release(release, animation_speed):
+    """Release time after animation-speed multiplier (clamped like the panel)."""
+    try:
+        return min(2.0, max(0.05, float(release) * float(animation_speed)))
+    except (TypeError, ValueError):
+        return 0.41
 
 
 # --------------------------------------------------------------------------- windows (titles, process names, rects only)
@@ -310,13 +391,22 @@ def play_click():
 # --------------------------------------------------------------------------- timing thread
 class Settings:
     def __init__(self, cfg):
-        self.target_s = cfg["release"]
+        self.release = cfg["release"]
+        self.animation_speed = cfg.get("animation_speed", 1.0)
         self.offset_ms = cfg["offset_ms"]
         self.button = cfg["button"]
         self.sound = cfg["sound"]
         self.flash = cfg["flash"]
         self.hold_ms = cfg.get("hold_ms", 120)
         self.enabled = cfg.get("enabled", True)
+        self.archetype = cfg.get("archetype", "custom")
+        self.auto_release = cfg.get("auto_release", False)
+        self.keyboard_shoot = cfg.get("keyboard_shoot", "X")
+        self.sync_target()
+
+    def sync_target(self):
+        """Recompute the live cue target from release × animation speed."""
+        self.target_s = effective_release(self.release, self.animation_speed)
 
 
 class Timer(threading.Thread):
@@ -359,6 +449,8 @@ class Timer(threading.Thread):
                         fired = True
                         if self.s.sound:
                             play_click()
+                        if self.s.auto_release:
+                            send_key_up(KEYBOARD_SHOOT_KEYS.get(self.s.keyboard_shoot, 0))
                         self.events.put(("cue", now))
                 elif held and not down:
                     held = False
@@ -732,6 +824,16 @@ class Panel(QWidget):
         self.btn_group.buttonClicked.connect(lambda b: self.set_attr("button", b.text()))
         v.addLayout(row)
 
+        v.addWidget(QLabel("ARCHETYPE", objectName="cap"))
+        self.arch = QComboBox()
+        for key, label in ARCHETYPE_LABELS:
+            self.arch.addItem(label, key)
+        i = self.arch.findData(s.archetype)
+        self.arch.setCurrentIndex(max(i, 0))
+        self.arch.activated.connect(self.pick_archetype)
+        self.arch.setToolTip("Presets set the base release time. Custom keeps your manual value.")
+        v.addWidget(self.arch)
+
         row = QHBoxLayout()
         col = QVBoxLayout()
         col.addWidget(QLabel("LAG OFFSET", objectName="cap"))
@@ -750,6 +852,30 @@ class Panel(QWidget):
         row.addLayout(col)
         v.addLayout(row)
 
+        row = QHBoxLayout()
+        col = QVBoxLayout()
+        col.addWidget(QLabel("ANIM SPEED", objectName="cap"))
+        # 50–200% stored as 0.50–2.00
+        self.speed = QSpinBox(minimum=50, maximum=200, singleStep=5, suffix=" %",
+                              value=int(round(s.animation_speed * 100)))
+        self.speed.valueChanged.connect(self.set_animation_speed)
+        self.speed.setToolTip("Multiplies your release time (100% = as set). Match equipped jumper speed.")
+        col.addWidget(self.speed)
+        row.addLayout(col)
+        row.addSpacing(6)
+        col = QVBoxLayout()
+        col.addWidget(QLabel("KB SHOOT", objectName="cap"))
+        self.kb = QComboBox()
+        for name in KEYBOARD_SHOOT_KEYS:
+            self.kb.addItem(name)
+        ki = self.kb.findText(s.keyboard_shoot)
+        self.kb.setCurrentIndex(max(ki, 0))
+        self.kb.activated.connect(lambda _: self.set_attr("keyboard_shoot", self.kb.currentText()))
+        self.kb.setToolTip("Keyboard key Auto-Release sends KEYUP for. Bind the same key to shoot in-game.")
+        col.addWidget(self.kb)
+        row.addLayout(col)
+        v.addLayout(row)
+
         v.addWidget(QLabel("CUE", objectName="cap"))
         tg = QHBoxLayout()
         for key, label in (("sound", "Sound"), ("flash", "Flash")):
@@ -759,6 +885,14 @@ class Panel(QWidget):
             tg.addWidget(b)
         tg.addWidget(QPushButton("Test", objectName="pill", clicked=self.test_cue))
         tg.addStretch()
+        self.auto_btn = QPushButton("Auto-Release", objectName="pill", checkable=True)
+        self.auto_btn.setChecked(s.auto_release)
+        self.auto_btn.setToolTip(
+            "At the cue, send a keyboard KEYUP for KB SHOOT. Off by default. "
+            "Does not release a physical gamepad button. May violate game ToS — practice use."
+        )
+        self.auto_btn.toggled.connect(lambda on: self.set_attr("auto_release", on))
+        tg.addWidget(self.auto_btn)
         self.on_btn = QPushButton(objectName="pill", checkable=True,
                                   clicked=lambda: self.set_enabled(self.on_btn.isChecked()))
         self.on_btn.setToolTip("END turns the overlay on / off without opening this panel")
@@ -952,16 +1086,42 @@ class Panel(QWidget):
 
     # ---------------------------------------------------------------- settings
     def show_value(self):
+        # Big number is the live cue target (release × animation speed).
         self.big.setText(f"{self.s.target_s:.3f}")
 
     def set_attr(self, key, val):
         setattr(self.s, key, val)
         self.cfg[key] = val
+        if key in ("release", "animation_speed"):
+            self.s.sync_target()
+            self.show_value()
         save_config(self.cfg)
 
+    def set_animation_speed(self, pct):
+        self.set_attr("animation_speed", round(pct / 100.0, 2))
+
+    def pick_archetype(self, _index=None):
+        key = self.arch.currentData()
+        self.s.archetype = key
+        self.cfg["archetype"] = key
+        base = ARCHETYPES.get(key)
+        if base is not None:
+            self.s.release = float(base)
+            self.cfg["release"] = self.s.release
+        self.s.sync_target()
+        save_config(self.cfg)
+        self.show_value()
+
     def nudge(self, d):
-        self.s.target_s = round(min(2.0, max(0.05, self.s.target_s + d)), 3)
-        self.cfg["release"] = self.s.target_s
+        # Nudge the base release; switch archetype to Custom so the preset no longer owns it.
+        self.s.release = round(min(2.0, max(0.05, self.s.release + d)), 3)
+        self.s.archetype = "custom"
+        self.cfg["release"] = self.s.release
+        self.cfg["archetype"] = "custom"
+        i = self.arch.findData("custom")
+        if i >= 0:
+            self.arch.setCurrentIndex(i)
+        self.s.sync_target()
         save_config(self.cfg)
         self.show_value()
 
