@@ -16,7 +16,8 @@ they mirror your Xbox pad through a ViGEm virtual controller and clear the shoot
 at your release time. Keyboard KEYUP remains a fallback. HidHide is recommended so the
 game / Xbox Remote Play sees only the virtual pad.
 
-HOME shows / hides the full settings panel. Use --xbox-macro for the compact macro strip.
+HOME shows / hides the full settings panel and the Xbox Macro strip together.
+Use --xbox-macro for the compact macro strip (still toggled by HOME).
 """
 
 import argparse
@@ -1009,7 +1010,7 @@ class Panel(QWidget):
             v.addWidget(pg)
         self.tab = 0
         self.tab_group.idClicked.connect(self.set_tab)
-        v.addWidget(QLabel("HOME  panel   ·   END  overlay on / off   ·   drag to move",
+        v.addWidget(QLabel("HOME  panel / macro   ·   END  overlay on / off   ·   drag to move",
                            objectName="hint", alignment=Qt.AlignCenter))
 
         self.sync_enabled()
@@ -1506,7 +1507,7 @@ class XboxMacroBar(QWidget):
         hdr.addWidget(QLabel("XBOX MACRO", objectName="title"))
         hdr.addStretch()
         more = QPushButton("Full settings", objectName="pill", clicked=self.open_full)
-        more.setToolTip("HOME also opens the full panel")
+        more.setToolTip("HOME toggles this strip and the full panel")
         hdr.addWidget(more)
         v.addLayout(hdr)
 
@@ -1592,6 +1593,21 @@ class XboxMacroBar(QWidget):
         if self.panel is not None and not self.panel.isVisible():
             self.panel.toggle()
 
+    def toggle(self):
+        """HOME: hide/show this strip the same way the full panel toggles."""
+        if self.isVisible():
+            self.hide()
+            if IS_WIN and self.panel is not None and self.panel.game and not self.panel.isVisible():
+                user32.SetForegroundWindow(self.panel.game["hwnd"])
+        else:
+            if self.panel is not None and self.panel.game:
+                x, y, _, _ = self.panel.game["rect"]
+                self.move(x + 24, y + 120)
+            elif self.panel is not None and self.panel.isVisible():
+                self.move(self.panel.x(), self.panel.y() + self.panel.height() + 8)
+            self.show()
+            self.raise_()
+
     def mousePressEvent(self, e):
         self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
@@ -1607,7 +1623,7 @@ class XboxMacroBar(QWidget):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Shot Timer HUD for NBA 2K27")
     p.add_argument("--xbox-macro", action="store_true",
-                   help="Start with the compact Xbox Macro strip (full settings via HOME)")
+                   help="Start with the compact Xbox Macro strip (HOME toggles strip + full settings)")
     return p.parse_args(argv)
 
 
@@ -1633,6 +1649,7 @@ def main(argv=None):
                 kind, val = timer.events.get_nowait()
                 if kind == "toggle":
                     panel.toggle()
+                    macro.toggle()
                 elif kind == "enable":
                     panel.set_enabled(not s.enabled)
                 elif kind == "pad":
