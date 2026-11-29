@@ -1,0 +1,24 @@
+# Shot Timer Overlay (step 1)
+
+A practice aid for NBA 2K27 jump-shot timing. You type a release time (say 0.41). When you press shoot, the app counts and gives you a click and a green flash at that moment, so you know when to let go. After each shot it shows when you actually released and how many ms early or late you were.
+
+It only **reads** your controller. It never presses or releases anything for you.
+
+## What I assumed
+- Windows PC with the game in **Borderless** or **Windowed** mode (exclusive fullscreen hides overlays).
+- Xbox-style (XInput) controller. A PlayStation pad works through Steam Input or DS4Windows.
+- Shooting with the **X button** (2K's default on Xbox). You can pick A, B, Y, LB or RB instead. Stick shooting isn't supported yet.
+
+## Run it
+1. Install Python 3.9 or newer from python.org (tick "Add Python to PATH").
+2. Put `shot_timer.py` in a folder and double-click it, or run `python shot_timer.py`.
+3. Check the panel says "Controller: connected".
+
+## Use it
+- **Release time (s)**: your target, for example `0.41`. Press Enter to apply.
+- **Jumper profile**: type a name (like "Base 98"), set its time, click **Save profile**.
+- **Lag offset (ms)**: fires the cue earlier by this much to make up for sound or display delay. Start at 0. If you're always late when releasing on the click, raise it by 10 to 20.
+- **Test cue**: plays the click and flash so you can see where the bar sits.
+- **Last release**: green within 15 ms, orange within 40 ms, red beyond that.
+
+Settings save to `shot_timer_config.json` next to the script.
