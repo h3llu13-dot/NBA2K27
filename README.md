@@ -30,7 +30,7 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 5. **Steam:** After enabling HidHide cloak, fully restart Steam + NBA 2K27. In Steam → NBA 2K27 → Properties → Controller, set **Disable Steam Input** so Steam does not keep feeding the physical pad into the game.
 
 ## Settings
-- **Release time**: the big number (live cue target after animation speed). **−** / **+** step the base release by 0.005 s.
+- **Release time**: the big number (live cue target after animation speed). **−** / **+** step the base release by **1 ms** (0.001 s). Click the number to type a value (seconds, or e.g. `350` for 0.350 s).
 - **Archetype**: Custom, Catch & Shoot (0.35s), Tall Forward (0.45s), or Medium Wing (0.40s). Presets set the base release; nudging switches back to Custom.
 - **Animation speed**: multiplies base release (100% = as set). Use this to match jumper animation speed.
 - **Shoot button**: X (2K default on Xbox), A, B, Y, RB or LB. PlayStation pads work through Steam Input or DS4Windows for the HUD; pad Auto-Release targets Xbox / XInput via ViGEm.

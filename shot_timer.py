@@ -44,8 +44,8 @@ from PySide6.QtCore import QPoint, QRectF, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QButtonGroup, QColorDialog, QComboBox, QDialog, QFontComboBox, QFrame,
-    QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QPushButton, QSlider, QSpinBox,
-    QVBoxLayout, QWidget,
+    QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton,
+    QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
 if IS_WIN:
@@ -1216,6 +1216,98 @@ class Timer(threading.Thread):
                 ctypes.windll.winmm.timeEndPeriod(1)
 
 
+# --------------------------------------------------------------------------- release editor (shared by panel + Xbox Macro)
+RELEASE_STEP_S = 0.001  # − / + step = 1 ms
+
+
+class BigReleaseEdit(QLineEdit):
+    """Large release readout. Click (or Tab) to type seconds; Enter / focus-out commits."""
+
+    def __init__(self, on_commit, parent=None):
+        super().__init__(parent)
+        self.setObjectName("big")
+        self.setAlignment(Qt.AlignCenter)
+        self.setFrame(False)
+        self.setToolTip("Click to type release time in seconds (e.g. 0.350)")
+        self._on_commit = on_commit
+        self._guard = False
+        self.editingFinished.connect(self._commit)
+
+    def show_seconds(self, value):
+        if self._guard or self.hasFocus():
+            return
+        self.blockSignals(True)
+        self.setText(f"{float(value):.3f}")
+        self.blockSignals(False)
+
+    def focusInEvent(self, e):
+        super().focusInEvent(e)
+        self.selectAll()
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.clearFocus()
+            return
+        if e.key() == Qt.Key_Escape:
+            self._guard = True
+            try:
+                self.clearFocus()
+            finally:
+                self._guard = False
+            self._on_commit(None)  # revert display
+            return
+        super().keyPressEvent(e)
+
+    def _commit(self):
+        if self._guard:
+            return
+        text = self.text().strip().replace(",", ".")
+        try:
+            val = float(text)
+        except ValueError:
+            self._on_commit(None)
+            return
+        # Allow typing milliseconds (e.g. 350 → 0.350) when clearly not seconds.
+        if val > 2.0 and val <= 2000:
+            val = val / 1000.0
+        val = round(min(2.0, max(0.05, val)), 3)
+        self._on_commit(val)
+
+
+def apply_release_seconds(owner, seconds):
+    """Set base release (seconds), mark archetype Custom, save, refresh linked UIs.
+
+    owner: Panel or XboxMacroBar with .s / .cfg and refresh helpers.
+    seconds: None means refresh display only (invalid / cancelled edit).
+    """
+    if seconds is not None:
+        owner.s.release = float(seconds)
+        owner.s.archetype = "custom"
+        owner.cfg["release"] = owner.s.release
+        owner.cfg["archetype"] = "custom"
+        owner.s.sync_target()
+        save_config(owner.cfg)
+    # Refresh this widget + the other surface if present.
+    if hasattr(owner, "show_value"):
+        owner.show_value()
+        if getattr(owner, "arch", None) is not None and seconds is not None:
+            i = owner.arch.findData("custom")
+            if i >= 0:
+                owner.arch.setCurrentIndex(i)
+    if hasattr(owner, "sync"):
+        owner.sync()
+    panel = getattr(owner, "panel", None)
+    if panel is not None:
+        panel.show_value()
+        if seconds is not None:
+            i = panel.arch.findData("custom")
+            if i >= 0:
+                panel.arch.setCurrentIndex(i)
+    macro = getattr(owner, "macro", None)
+    if macro is not None:
+        macro.sync()
+
+
 # --------------------------------------------------------------------------- theme
 THEMES_DIR = os.path.join(APP_DIR, "themes")
 
@@ -1448,7 +1540,10 @@ def build_qss(t):
 #card {{ background: {rgba(t['panel_bg'], int(255 * t['panel_opacity'] / 100))};
         border: 1px solid rgba(255,255,255,22); border-radius: {r}px; }}
 QLabel#title {{ font-size: {f - 1}px; font-weight: 700; letter-spacing: 3px; color: {mut}; }}
-QLabel#big {{ font-size: {round(f * 3.4)}px; font-weight: 600; }}
+QLabel#big, QLineEdit#big {{ font-size: {round(f * 3.4)}px; font-weight: 600; }}
+QLineEdit#big {{ background: transparent; border: 1px solid transparent; padding: 0 6px;
+                 min-height: 48px; min-width: 118px; selection-background-color: {rgba(acc, 90)}; }}
+QLineEdit#big:focus {{ border: 1px solid {rgba(acc, 200)}; background: rgba(255,255,255,10); }}
 QLabel#unit {{ font-size: {f + 3}px; color: {mut}; padding-bottom: 8px; }}
 QLabel#cap {{ font-size: {f - 2}px; font-weight: 600; letter-spacing: 1.5px; color: {mut}; }}
 QLabel#status {{ font-size: {f - 1}px; color: {mut}; }}
@@ -1554,13 +1649,13 @@ class Panel(QWidget):
         s = self.s
 
         big = QHBoxLayout()
-        big.addWidget(QPushButton("−", objectName="round", clicked=lambda: self.nudge(-0.005)))
+        big.addWidget(QPushButton("−", objectName="round", clicked=lambda: self.nudge(-RELEASE_STEP_S)))
         big.addStretch()
-        self.big = QLabel(objectName="big")
+        self.big = BigReleaseEdit(self._commit_release, self)
         big.addWidget(self.big)
         big.addWidget(QLabel("s", objectName="unit"), 0, Qt.AlignBottom)
         big.addStretch()
-        big.addWidget(QPushButton("+", objectName="round", clicked=lambda: self.nudge(0.005)))
+        big.addWidget(QPushButton("+", objectName="round", clicked=lambda: self.nudge(RELEASE_STEP_S)))
         v.addLayout(big)
         self.last = QLabel("Take a shot to see your release", objectName="status", alignment=Qt.AlignCenter)
         v.addWidget(self.last)
@@ -1881,7 +1976,10 @@ class Panel(QWidget):
     # ---------------------------------------------------------------- settings
     def show_value(self):
         # Big number is the live cue target (release × animation speed).
-        self.big.setText(f"{self.s.target_s:.3f}")
+        self.big.show_seconds(self.s.target_s)
+
+    def _commit_release(self, seconds):
+        apply_release_seconds(self, seconds)
 
     def set_attr(self, key, val):
         setattr(self.s, key, val)
@@ -1889,6 +1987,9 @@ class Panel(QWidget):
         if key in ("release", "animation_speed"):
             self.s.sync_target()
             self.show_value()
+            macro = getattr(self, "macro", None)
+            if macro is not None:
+                macro.sync()
         if key in ("auto_release", "xbox_macro"):
             self.s.sync_feeder()
         save_config(self.cfg)
@@ -1913,19 +2014,13 @@ class Panel(QWidget):
         self.s.sync_target()
         save_config(self.cfg)
         self.show_value()
+        macro = getattr(self, "macro", None)
+        if macro is not None:
+            macro.sync()
 
     def nudge(self, d):
-        # Nudge the base release; switch archetype to Custom so the preset no longer owns it.
-        self.s.release = round(min(2.0, max(0.05, self.s.release + d)), 3)
-        self.s.archetype = "custom"
-        self.cfg["release"] = self.s.release
-        self.cfg["archetype"] = "custom"
-        i = self.arch.findData("custom")
-        if i >= 0:
-            self.arch.setCurrentIndex(i)
-        self.s.sync_target()
-        save_config(self.cfg)
-        self.show_value()
+        # Nudge the base release by 1 ms steps; Custom so a preset no longer owns it.
+        apply_release_seconds(self, round(min(2.0, max(0.05, self.s.release + d)), 3))
 
     def test_cue(self):
         """Play a demo of the meter: fill, cue, and a perfect release."""
@@ -2110,11 +2205,11 @@ class XboxMacroBar(QWidget):
         v.addWidget(QLabel("OFFLINE / PRACTICE ONLY", objectName="cap"))
 
         row = QHBoxLayout()
-        row.addWidget(QPushButton("−", objectName="round", clicked=lambda: self.nudge(-0.005)))
-        self.big = QLabel(objectName="big")
+        row.addWidget(QPushButton("−", objectName="round", clicked=lambda: self.nudge(-RELEASE_STEP_S)))
+        self.big = BigReleaseEdit(self._commit_release, self)
         row.addWidget(self.big, 0, Qt.AlignCenter)
         row.addWidget(QLabel("s", objectName="unit"), 0, Qt.AlignBottom)
-        row.addWidget(QPushButton("+", objectName="round", clicked=lambda: self.nudge(0.005)))
+        row.addWidget(QPushButton("+", objectName="round", clicked=lambda: self.nudge(RELEASE_STEP_S)))
         v.addLayout(row)
 
         self.macro_btn = QPushButton(objectName="pill", checkable=True)
@@ -2142,13 +2237,16 @@ class XboxMacroBar(QWidget):
         self.setStyleSheet(build_qss(self.t))
 
     def sync(self):
-        self.big.setText(f"{self.s.target_s:.3f}")
+        self.big.show_seconds(self.s.target_s)
         on = self.s.xbox_macro
         self.macro_btn.blockSignals(True)
         self.macro_btn.setChecked(on)
         self.macro_btn.setText("Xbox Macro  ON" if on else "Xbox Macro  OFF")
         self.macro_btn.blockSignals(False)
         self.refresh_status()
+
+    def _commit_release(self, seconds):
+        apply_release_seconds(self, seconds)
 
     def refresh_status(self):
         st, detail, active, hh = FEEDER.snapshot()
@@ -2196,18 +2294,7 @@ class XboxMacroBar(QWidget):
             pass
 
     def nudge(self, d):
-        self.s.release = round(min(2.0, max(0.05, self.s.release + d)), 3)
-        self.s.archetype = "custom"
-        self.cfg["release"] = self.s.release
-        self.cfg["archetype"] = "custom"
-        self.s.sync_target()
-        save_config(self.cfg)
-        self.sync()
-        if self.panel is not None:
-            self.panel.show_value()
-            i = self.panel.arch.findData("custom")
-            if i >= 0:
-                self.panel.arch.setCurrentIndex(i)
+        apply_release_seconds(self, round(min(2.0, max(0.05, self.s.release + d)), 3))
 
     def open_full(self):
         if self.panel is not None and not self.panel.isVisible():
@@ -2253,6 +2340,7 @@ def main(argv=None):
     hud = Hud(s, theme)
     panel = Panel(cfg, s, hud, theme)
     macro = XboxMacroBar(cfg, s, theme, panel)
+    panel.macro = macro  # keep big release editors in sync
     timer = Timer(s)
     # Last visible pair before HOME hid everything — restore together (never swap).
     chrome = {"panel": not args.xbox_macro, "macro": True}
