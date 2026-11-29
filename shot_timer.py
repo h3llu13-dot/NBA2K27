@@ -274,12 +274,24 @@ class INPUT(ctypes.Structure):
 
 
 def send_key_up(vk):
-    """Release a virtual key via SendInput. No-op off Windows or on bad vk."""
+    """Release a virtual key via SendInput (KEYUP). No-op off Windows or on bad vk."""
     if not IS_WIN or not vk:
         return False
     inp = INPUT(type=1)  # INPUT_KEYBOARD
     inp.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0x0002, time=0, dwExtraInfo=0)  # KEYEVENTF_KEYUP
     return user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)) == 1
+
+
+def send_key_tap(vk):
+    """KEYDOWN then KEYUP — stronger keyboard fallback if the game listens for a full edge."""
+    if not IS_WIN or not vk:
+        return False
+    down = INPUT(type=1)
+    down.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+    up = INPUT(type=1)
+    up.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0x0002, time=0, dwExtraInfo=0)
+    arr = (INPUT * 2)(down, up)
+    return user32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(INPUT)) == 2
 
 
 def effective_release(release, animation_speed):
@@ -893,6 +905,11 @@ class AdaptiveLearner:
         """actual_s = hold duration when shoot cleared. Positive (actual-target) = late."""
         if not getattr(settings, "adaptive_learn", False):
             return False
+        # Ignore huge manual holds when Auto was on but never fired (e.g. meter-only miss) —
+        # those would drag release toward the floor and break practice.
+        if source == "manual" and settings.wants_auto() and actual_s > settings.target_s + 0.25:
+            self.note = "learn: skipped (auto expected; manual hold too long)"
+            return False
         target = settings.target_s
         err = actual_s - target
         # Ignore near-perfect auto cues (±8 ms) — nothing useful to learn.
@@ -977,13 +994,28 @@ class Timer(threading.Thread):
             # Priority #1: clear shoot on ViGEm immediately (burst), then keep suppressing.
             FEEDER.force_release_shoot(self.s.button)
             FEEDER.tick(self.s.button)
-            send_key_up(KEYBOARD_SHOOT_KEYS.get(self.s.keyboard_shoot, 0))
+            vk = KEYBOARD_SHOOT_KEYS.get(self.s.keyboard_shoot, 0)
+            send_key_up(vk)
+            send_key_tap(vk)  # edge for games that ignore lone KEYUP
             auto_done = True
             elapsed_ms = (now - t0) * 1000
             st, detail, active, hh = FEEDER.snapshot()
+            # Observe virtual slot: shoot bit must be clear after burst (proof for logs).
+            virt_btn = -1
+            try:
+                idx_v = next(iter(FEEDER.virtual_slots)) if FEEDER.virtual_slots else None
+                if idx_v is not None and XINPUT is not None:
+                    stt = XINPUT_STATE()
+                    if XINPUT.XInputGetState(idx_v, ctypes.byref(stt)) == 0:
+                        virt_btn = int(stt.Gamepad.wButtons)
+            except Exception:
+                virt_btn = -1
+            mask = BUTTONS.get(self.s.button, 0x4000)
+            cleared = (virt_btn >= 0) and ((virt_btn & mask) == 0)
             debug_log(
                 f"CUE {source} elapsed={elapsed_ms:.1f}ms button={self.s.button} "
-                f"mode={self.s.cue_mode} suppress=1 feeder={st}/{detail!r} "
+                f"mode={self.s.cue_mode} suppress=1 virt_buttons=0x{(virt_btn if virt_btn >= 0 else 0):04X} "
+                f"shoot_cleared={cleared} feeder={st}/{detail!r} "
                 f"active={active} hidhide={hh} steam={steam_running()}"
             )
             self.events.put(("cue", now))
@@ -1063,8 +1095,13 @@ class Timer(threading.Thread):
                     if not fired and (shown or self.s.wants_auto()):
                         if self.s.cue_mode == "timer" and timer_due:
                             should, cue_source = True, "timer"
-                        elif self.s.cue_mode == "meter" and meter_hit:
-                            should, cue_source = True, "meter"
+                        elif self.s.cue_mode == "meter":
+                            # Meter preferred; when Auto/Macro is on, always fall back to open-loop
+                            # timer so a dead pixel watch can never block release (green=0 forever).
+                            if meter_hit:
+                                should, cue_source = True, "meter"
+                            elif timer_due and self.s.wants_auto():
+                                should, cue_source = True, "timer-fallback"
                         elif self.s.cue_mode == "both":
                             # Prefer timer on time — reliable open-loop; meter can only fire early.
                             if timer_due:
@@ -1555,7 +1592,7 @@ class Panel(QWidget):
             b.setProperty("cue_mode", key)
             tip = {
                 "timer": "Open-loop: fire at your release time (default).",
-                "meter": "Watch on-screen meter green via screen pixels (no game memory).",
+                "meter": "Prefer on-screen meter green (pixels). With Auto/Macro ON, falls back to the timer so release never stalls.",
                 "both": "Fire on meter green or timer — whichever first (backup path).",
             }[key]
             b.setToolTip(tip)
