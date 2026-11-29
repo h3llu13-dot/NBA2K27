@@ -534,12 +534,8 @@ def window_key(w):
 
 
 def looks_like_game(text):
-    t = text.lower()
+    t = (text or "").lower()
     return any(h in t for h in GAME_HINTS)
-
-
-def is_game_window(w):
-    return bool(w) and (looks_like_game(w.get("exe", "")) or looks_like_game(w.get("title", "")))
 
 
 _SHELL_EXES = {
@@ -551,6 +547,19 @@ _SHELL_EXES = {
 def is_shell_window(w):
     return bool(w) and (w.get("exe") or "").lower() in _SHELL_EXES
 
+
+def is_game_window(w):
+    """True for NBA 2K windows. Ignores shell hosts and Explorer folder paths like ...\\NBA2K27."""
+    if not w or is_shell_window(w):
+        return False
+    exe = w.get("exe", "") or ""
+    if looks_like_game(exe):
+        return True
+    title = w.get("title", "") or ""
+    # Folder paths in Explorer titles contain "NBA2K27" and must not count as the game.
+    if ("\\" in title) or ("/" in title) or title.lower().endswith(".exe"):
+        return False
+    return looks_like_game(title)
 
 def find_game(choice):
     """Return (window or None, note). choice is "" for auto, an exe name, or "title:<title>"."""
