@@ -335,6 +335,8 @@ class PadFeeder:
 
     # Keep last physical sample this long when XInput briefly drops mid-shot (stepback / stick).
     MISS_GRACE_S = 0.12
+    # While shoot is latched (jumper in progress), never drop the last sample / reset ViGEm.
+    LATCH_MISS_GRACE_S = 2.5
 
     def __init__(self):
         self.gamepad = None
@@ -350,6 +352,7 @@ class PadFeeder:
         self._last_pad = None
         self._last_idx = None
         self._miss_since = None
+        self._vg_btn_cache = {}
 
     @property
     def active(self):
@@ -434,24 +437,10 @@ class PadFeeder:
             if not self.latch_shoot and not self.suppress_shoot:
                 pass  # next tick mirrors physical as-is
 
-    def _write_report_locked(self, pad, shoot_button, force_clear_shoot=False):
-        """Write one virtual report from a physical pad sample. Caller holds lock."""
-        mask = BUTTONS.get(shoot_button, 0x4000)
-        buttons = pad.wButtons
-        # Hold shoot steady while latched so stepback/XInput flicker cannot re-edge X in-game.
-        if self.latch_shoot and not (force_clear_shoot or self.suppress_shoot):
-            buttons |= mask
-        if force_clear_shoot or self.suppress_shoot:
-            buttons &= ~mask
-        report = self.gamepad.report
-        report.wButtons = buttons
-        report.bLeftTrigger = pad.bLeftTrigger
-        report.bRightTrigger = pad.bRightTrigger
-        report.sThumbLX = pad.sThumbLX
-        report.sThumbLY = pad.sThumbLY
-        report.sThumbRX = pad.sThumbRX
-        report.sThumbRY = pad.sThumbRY
-        # Also clear via vgamepad helper when available (some hosts honor this path better).
+    def _vg_shoot_btn(self, shoot_button):
+        """Cached vgamepad enum for the configured shoot face button."""
+        if shoot_button in self._vg_btn_cache:
+            return self._vg_btn_cache[shoot_button]
         try:
             import vgamepad as vg
             btn_map = {
@@ -463,10 +452,39 @@ class PadFeeder:
                 "RB": vg.XUSB_BUTTON.XUSB_GAMEPAD_RIGHT_SHOULDER,
             }
             vg_btn = btn_map.get(shoot_button)
-            if vg_btn is not None and (force_clear_shoot or self.suppress_shoot):
-                self.gamepad.release_button(button=vg_btn)
         except Exception:
-            pass
+            vg_btn = None
+        self._vg_btn_cache[shoot_button] = vg_btn
+        return vg_btn
+
+    def _write_report_locked(self, pad, shoot_button, force_clear_shoot=False):
+        """Write one virtual report from a physical pad sample. Caller holds lock."""
+        mask = BUTTONS.get(shoot_button, 0x4000)
+        buttons = pad.wButtons
+        # Hold shoot steady while latched so stepback/XInput flicker cannot re-edge X in-game.
+        latch = self.latch_shoot and not (force_clear_shoot or self.suppress_shoot)
+        if latch:
+            buttons |= mask
+        if force_clear_shoot or self.suppress_shoot:
+            buttons &= ~mask
+        report = self.gamepad.report
+        report.wButtons = buttons
+        report.bLeftTrigger = pad.bLeftTrigger
+        report.bRightTrigger = pad.bRightTrigger
+        report.sThumbLX = pad.sThumbLX
+        report.sThumbLY = pad.sThumbLY
+        report.sThumbRX = pad.sThumbRX
+        report.sThumbRY = pad.sThumbRY
+        # press/release helpers — report bits alone can miss edges on some hosts mid-stick.
+        vg_btn = self._vg_shoot_btn(shoot_button)
+        if vg_btn is not None:
+            try:
+                if force_clear_shoot or self.suppress_shoot:
+                    self.gamepad.release_button(button=vg_btn)
+                elif latch:
+                    self.gamepad.press_button(button=vg_btn)
+            except Exception:
+                pass
         self.gamepad.update()
         return buttons
 
@@ -522,15 +540,16 @@ class PadFeeder:
                 now = time.perf_counter()
                 if self._miss_since is None:
                     self._miss_since = now
-                grace = (now - self._miss_since) < self.MISS_GRACE_S
+                grace_s = self.LATCH_MISS_GRACE_S if self.latch_shoot else self.MISS_GRACE_S
+                grace = (now - self._miss_since) < grace_s
                 if grace and self._last_pad is not None:
                     idx, pad = self._last_idx, self._last_pad
                 else:
                     self.physical_index = None
                     self.status = "ready"
                     self.detail = "Waiting for Xbox controller"
-                    # Only reset after sustained miss — never on a one-poll glitch.
-                    if not grace:
+                    # Only reset after sustained miss — never mid-latched jumper / one-poll glitch.
+                    if not grace and not self.latch_shoot:
                         try:
                             self.gamepad.reset()
                             self.gamepad.update()
@@ -545,7 +564,7 @@ class PadFeeder:
                 self._last_idx = idx
             self.physical_index = idx
             try:
-                buttons = self._write_report_locked(pad, shoot_button)
+                self._write_report_locked(pad, shoot_button)
             except Exception as e:
                 self.status = "error"
                 self.detail = f"Feeder update failed: {e}"[:90]
@@ -563,6 +582,11 @@ class PadFeeder:
     def snapshot(self):
         with self._lock:
             return self.status, self.detail, self.active, hidhide_present()
+
+    def last_physical_pad(self):
+        """Latest mirrored physical sample (for stick engagement checks)."""
+        with self._lock:
+            return self._last_pad
 
 
 def steam_running():
@@ -1079,7 +1103,16 @@ class Timer(threading.Thread):
         return True, auto_done
 
     # Require shoot UP this long before ending a latched hold (filters stepback XInput flicker).
-    RELEASE_DEBOUNCE_S = 0.05
+    RELEASE_DEBOUNCE_S = 0.12
+    # Left-stick magnitude (XInput ±32767) treated as running / step-jump engagement.
+    STICK_ENGAGED = 10000
+
+    @staticmethod
+    def _stick_engaged(pad):
+        if pad is None:
+            return False
+        lx, ly = int(pad.sThumbLX), int(pad.sThumbLY)
+        return (lx * lx + ly * ly) >= (Timer.STICK_ENGAGED * Timer.STICK_ENGAGED)
 
     def run(self):
         if IS_WIN:
@@ -1090,6 +1123,7 @@ class Timer(threading.Thread):
         last_feeder_status = None
         cue_source = "timer"
         mask = BUTTONS.get(self.s.button, 0x4000)
+        last_pad_struct = None
         try:
             while self.running:
                 mask = BUTTONS.get(self.s.button, 0x4000)
@@ -1103,6 +1137,7 @@ class Timer(threading.Thread):
                         self.events.put(("enable", None))
                     end = e
 
+                pad_struct = None
                 # Keep ViGEm mirror warm whenever Auto-Release or Xbox Macro is on.
                 if self.s.wants_auto():
                     pad, btn = FEEDER.tick(self.s.button)
@@ -1112,16 +1147,24 @@ class Timer(threading.Thread):
                         last_feeder_status = (st, detail)
                     if pad is None:
                         # Fall back to raw read if feeder has no physical pad yet.
-                        pad, btn = read_buttons(FEEDER.virtual_slots)
+                        pad, pad_struct = read_pad_state(FEEDER.virtual_slots)
+                        btn = pad_struct.wButtons if pad_struct else 0
+                    else:
+                        # Prefer last feeder sample for stick engagement checks.
+                        pad_struct = FEEDER.last_physical_pad()
                 else:
-                    pad, btn = read_buttons()
+                    pad, pad_struct = read_pad_state()
+                    btn = pad_struct.wButtons if pad_struct else 0
                     FEEDER.clear_suppress()
                     FEEDER.set_latch_shoot(False)
 
+                if pad_struct is not None:
+                    last_pad_struct = pad_struct
                 if pad != last_pad:
                     self.events.put(("pad", pad))
                     last_pad = pad
                 now = time.perf_counter()
+                stick_on = self._stick_engaged(pad_struct or last_pad_struct)
                 # Raw shoot from physical (or missing pad). While a hold is latched, ignore brief
                 # XInput drops / stick-induced flicker so t0 and ViGEm X do not restart mid-shot.
                 if pad is None and held:
@@ -1129,6 +1172,10 @@ class Timer(threading.Thread):
                 else:
                     raw_down = bool(btn & mask)
                 if raw_down:
+                    up_since = None
+                    down = True
+                elif held and not fired and self.s.wants_auto() and stick_on:
+                    # Running / step-jump: keep hold until cue — stick motion must not cancel.
                     up_since = None
                     down = True
                 elif held:
@@ -1145,13 +1192,16 @@ class Timer(threading.Thread):
                     cue_source = "timer"
                     FEEDER.clear_suppress()
                     FEEDER.set_latch_shoot(True)
+                    # Push one latched report immediately so ViGEm X is asserted before stick moves.
+                    if self.s.wants_auto():
+                        FEEDER.tick(self.s.button)
                     METER_CUE.reset()
                     if self.s.wants_auto() or self.s.uses_meter_cue():
                         debug_log._force = True
                         st, detail, active, hh = FEEDER.snapshot()
                         debug_log(
                             f"HOLD start button={self.s.button} target={self.s.target_s:.3f}s "
-                            f"mode={self.s.cue_mode} hold_ms={self.s.hold_ms} "
+                            f"mode={self.s.cue_mode} hold_ms={self.s.hold_ms} stick={int(stick_on)} "
                             f"feeder={st}/{detail!r} active={active} hidhide={hh}"
                         )
                 elif held and down:
@@ -1195,19 +1245,40 @@ class Timer(threading.Thread):
                         # Keep pushing cleared shoot while finger still down.
                         FEEDER.tick(self.s.button)
                 elif held and not down:
-                    if self.s.wants_auto() or self.s.uses_meter_cue():
+                    # Last chance: if the open-loop timer is already due, fire instead of abandoning
+                    # (seen in logs as HOLD end ~target with fired=False during step-jump).
+                    timer_due = (
+                        self.s.wants_auto()
+                        and not fired
+                        and self.s.uses_timer_cue()
+                        and (now - t0 >= self.s.target_s - self.s.offset_ms / 1000)
+                    )
+                    if timer_due:
+                        if not shown:
+                            shown = True
+                            self.events.put(("press", t0))
+                        FEEDER.set_latch_shoot(False)
+                        fired, auto_done = self._fire_cue(t0, now, "timer-late")
                         debug_log(
-                            f"HOLD end elapsed={(now - t0)*1000:.1f}ms fired={fired} "
-                            f"auto_done={auto_done} meter={METER_CUE.detail}"
+                            f"HOLD end-rescue cue elapsed={(now - t0)*1000:.1f}ms "
+                            f"stick={int(stick_on)} (shoot-up at target during stick/flicker)"
                         )
-                    held = False
-                    up_since = None
-                    METER_CUE.stop_watch()
-                    FEEDER.set_latch_shoot(False)
-                    FEEDER.clear_suppress()
-                    if shown and not auto_done:
-                        self.events.put(("release", (now - t0, "manual")))
-                    auto_done = False
+                        # Stay held with suppress; require a fresh UP debounce before ending.
+                        up_since = now
+                    else:
+                        if self.s.wants_auto() or self.s.uses_meter_cue():
+                            debug_log(
+                                f"HOLD end elapsed={(now - t0)*1000:.1f}ms fired={fired} "
+                                f"auto_done={auto_done} stick={int(stick_on)} meter={METER_CUE.detail}"
+                            )
+                        held = False
+                        up_since = None
+                        METER_CUE.stop_watch()
+                        FEEDER.set_latch_shoot(False)
+                        FEEDER.clear_suppress()
+                        if shown and not auto_done:
+                            self.events.put(("release", (now - t0, "manual")))
+                        auto_done = False
                 time.sleep(0.001)
         finally:
             FEEDER.set_latch_shoot(False)
