@@ -9,7 +9,10 @@ It only **reads** your controller. It never presses or releases anything for you
 - Xbox-style (XInput) controller. A PlayStation pad works through Steam Input or DS4Windows.
 - Shooting with the **X button** (2K's default on Xbox). You can pick A, B, Y, LB or RB instead. Stick shooting isn't supported yet.
 
-## Run it
+## Run it (exe, no Python needed)
+Download **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/NBA2K27/releases/tag/latest) and double-click it. Windows SmartScreen may warn because the exe isn't signed: click "More info" then "Run anyway". Every push to `main` rebuilds it.
+
+## Run it from source
 1. Install Python 3.9 or newer from python.org (tick "Add Python to PATH").
 2. Put `shot_timer.py` in a folder and double-click it, or run `python shot_timer.py`.
 3. Check the panel says "Controller: connected".

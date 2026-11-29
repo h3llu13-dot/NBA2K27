@@ -30,7 +30,8 @@ if sys.platform != "win32":
 
 import winsound  # noqa: E402
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+# Next to the .exe when built with PyInstaller, next to the script otherwise
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 CONFIG_PATH = os.path.join(APP_DIR, "shot_timer_config.json")
 
 # --------------------------------------------------------------------------- XInput
