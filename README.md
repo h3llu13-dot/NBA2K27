@@ -2,7 +2,7 @@
 
 A practice aid for jump-shot timing. Set your release time (say 0.410 s). When you press shoot, an animated meter appears over the game and fills toward your release point. It flashes green with a click right at that moment. When you let go it shows your actual release and how many ms early or late you were.
 
-![Panel](docs/panel.png)
+![Panel](docs/panel.png) ![Theme editor](docs/theme.png)
 ![Meter](docs/meter.png)
 
 It reads your controller and the HOME key only. It does not read game memory, inject into the game, or press buttons for you.
@@ -20,15 +20,21 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 - **HOME** shows and hides the panel. Hiding hands focus back to the game. Drag the panel to move it.
 
 ## Settings
-- **Release time**: the big number. **−** / **+** step it by 0.005 s. It saves to the current jumper.
-- **Jumper**: type a name and **Save** to keep a release time per jump shot.
+- **Release time**: the big number. **−** / **+** step it by 0.005 s.
 - **Shoot button**: X (2K default on Xbox), A, B, Y, RB or LB. PlayStation pads work through Steam Input or DS4Windows.
 - **Tap filter** (default 120 ms): the meter only appears once the shoot button is held this long, so quick taps like steals or passes don't trigger it. Timing still counts from the moment you pressed.
 - **Lag offset**: fires the cue earlier by this many ms to make up for sound or display delay.
 - **Sound / Flash**: which cues to use. **Test** plays a demo.
 - Meter result colours: green within 15 ms, orange within 40 ms, red beyond.
 
-Settings save to `shot_timer_config.json` next to the exe.
+## Theme editor
+Open the **THEME** tab in the panel. While it's open, a sample meter stays on screen so you can see every change live.
+- **Colors**: accent, panel, text, labels, meter fill, green zone and meter box. Click a swatch to pick a color.
+- **Look & layout**: panel opacity, corner radius, font size, meter width, height and position, meter box opacity, and font.
+- **Save / Load**: type a name and press Save. Themes are stored as JSON in a `themes` folder next to the exe, so you can share them: drop someone's `.json` in that folder and Load it.
+- **Reset to default** brings back the original look.
+
+Settings and the current theme save to `shot_timer_config.json` next to the exe.
 
 ## Run from source
 `pip install PySide6` then `python shot_timer.py` (Windows).

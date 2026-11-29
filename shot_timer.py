@@ -35,8 +35,9 @@ os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "0")
 from PySide6.QtCore import QPoint, QRectF, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QButtonGroup, QComboBox, QFrame, QGraphicsDropShadowEffect,
-    QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QColorDialog, QComboBox, QDialog, QFontComboBox, QFrame,
+    QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QPushButton, QSlider, QSpinBox,
+    QVBoxLayout, QWidget,
 )
 
 if IS_WIN:
@@ -49,17 +50,13 @@ APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen
 CONFIG_PATH = os.path.join(APP_DIR, "shot_timer_config.json")
 
 # --------------------------------------------------------------------------- palette
-ACCENT = "#2BE47A"
-TEXT = "#E9EDF3"
-MUTED = "#8B94A5"
 WARN = "#FFB547"
 BAD = "#FF5A5F"
 FONT = "Segoe UI Variable Display" if IS_WIN else "DejaVu Sans"
 
 # --------------------------------------------------------------------------- config
 DEFAULT_CONFIG = {
-    "profiles": {"Default": 0.41},
-    "active": "Default",
+    "release": 0.41,
     "button": "X",
     "offset_ms": 0,
     "sound": True,
@@ -67,20 +64,27 @@ DEFAULT_CONFIG = {
     "window_exe": "",          # "" = auto-detect NBA 2K27
     "hold_ms": 120,            # ignore taps shorter than this (steals, passes)
     "enabled": True,           # END turns the overlay on / off
-    "meter_y": 0.62,           # meter height on the game window (0 top, 1 bottom)
+    "theme": {},               # look of the panel and meter, see DEFAULT_THEME
 }
 
 
 def load_config():
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            cfg = dict(DEFAULT_CONFIG, **json.load(f))
+            raw = json.load(f)
+        cfg = dict(DEFAULT_CONFIG, **raw)
     except (OSError, ValueError, TypeError):
-        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    if not cfg["profiles"]:
-        cfg["profiles"] = {"Default": 0.41}
-    if cfg["active"] not in cfg["profiles"]:
-        cfg["active"] = next(iter(cfg["profiles"]))
+        raw, cfg = {}, json.loads(json.dumps(DEFAULT_CONFIG))
+    # older versions kept per-jumper profiles: keep the one that was in use
+    profiles = cfg.pop("profiles", None)
+    active = cfg.pop("active", None)
+    if isinstance(profiles, dict) and profiles and "release" not in raw:
+        cfg["release"] = profiles.get(active, next(iter(profiles.values())))
+    cfg.pop("meter_y", None)
+    try:
+        cfg["release"] = min(2.0, max(0.05, float(cfg["release"])))
+    except (TypeError, ValueError):
+        cfg["release"] = 0.41
     if cfg["button"] not in BUTTONS:
         cfg["button"] = "X"
     return cfg
@@ -306,7 +310,7 @@ def play_click():
 # --------------------------------------------------------------------------- timing thread
 class Settings:
     def __init__(self, cfg):
-        self.target_s = cfg["profiles"][cfg["active"]]
+        self.target_s = cfg["release"]
         self.offset_ms = cfg["offset_ms"]
         self.button = cfg["button"]
         self.sound = cfg["sound"]
@@ -366,30 +370,98 @@ class Timer(threading.Thread):
                 ctypes.windll.winmm.timeEndPeriod(1)
 
 
+# --------------------------------------------------------------------------- theme
+THEMES_DIR = os.path.join(APP_DIR, "themes")
+
+DEFAULT_THEME = {
+    "accent": "#2BE47A",          # buttons, perfect release, cue glow
+    "panel_bg": "#0E1016",        # panel background
+    "panel_opacity": 91,          # %
+    "text": "#E9EDF3",
+    "muted": "#8B94A5",           # labels and captions
+    "meter_fill": "#FFFFFF",      # meter fill before the cue
+    "meter_zone": "#2BE47A",      # green window around your release time
+    "meter_bg": "#0A0C12",        # box behind the meter
+    "meter_bg_opacity": 67,       # %
+    "radius": 18,                 # panel corner radius, px
+    "meter_width": 340,
+    "meter_height": 16,
+    "meter_y": 62,                # % from the top of the game window
+    "font": FONT,
+    "font_size": 13,
+}
+
+THEME_COLORS = [("accent", "Accent"), ("panel_bg", "Panel"), ("text", "Text"), ("muted", "Labels"),
+                ("meter_fill", "Meter fill"), ("meter_zone", "Green zone"), ("meter_bg", "Meter box")]
+THEME_SLIDERS = [("panel_opacity", "Panel opacity", 30, 100, "%"), ("radius", "Corner radius", 0, 30, "px"),
+                 ("font_size", "Font size", 10, 18, "px"), ("meter_width", "Meter width", 160, 720, "px"),
+                 ("meter_height", "Meter height", 6, 40, "px"), ("meter_y", "Meter position", 5, 95, "%"),
+                 ("meter_bg_opacity", "Meter box opacity", 0, 100, "%")]
+
+
+def clean_theme(t):
+    out = dict(DEFAULT_THEME)
+    if isinstance(t, dict):
+        for k, v in t.items():
+            if k in DEFAULT_THEME and type(v) is type(DEFAULT_THEME[k]):
+                out[k] = v
+    for k, _ in THEME_COLORS:
+        if not QColor(out[k]).isValid():
+            out[k] = DEFAULT_THEME[k]
+    for k, _, lo, hi, _ in THEME_SLIDERS:
+        out[k] = max(lo, min(hi, int(out[k])))
+    return out
+
+
+def list_themes():
+    try:
+        return sorted(f[:-5] for f in os.listdir(THEMES_DIR) if f.lower().endswith(".json"))
+    except OSError:
+        return []
+
+
+def qc(hex_color, alpha=255):
+    c = QColor(hex_color)
+    c.setAlpha(alpha)
+    return c
+
+
+def rgba(hex_color, alpha):
+    c = QColor(hex_color)
+    return f"rgba({c.red()},{c.green()},{c.blue()},{alpha})"
+
+
+def on_color(hex_color):
+    """Dark or light text, whichever reads better on this color."""
+    return "#06140C" if QColor(hex_color).lightnessF() > 0.55 else "#FFFFFF"
+
+
 # --------------------------------------------------------------------------- HUD layer
 class Hud(QWidget):
     """Game-sized, click-through, transparent layer over the game. Draws the release meter."""
 
-    W, H = 340, 16
-
-    def __init__(self, s):
+    def __init__(self, s, theme):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
                          | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.s = s
-        self.meter_y = 0.62
+        self.s, self.t = s, theme
         self.t0 = None          # press time
         self.released = None    # seconds held
         self.cue_at = None
         self.fade_until = 0.0
         self.toast = None
+        self.demo = False       # theme editor open: draw a still sample meter
         self.tick = QTimer(self, interval=8, timeout=self.update)
 
     def place(self, rect):
         x, y, w, h = rect
         if self.geometry().getRect() != (x, y, w, h):
             self.setGeometry(x, y, w, h)
+
+    def set_demo(self, on):
+        self.demo = on
+        self.update()
 
     def show_toast(self, text, color):
         self.toast = (text, color, time.perf_counter() + 1.2)
@@ -411,6 +483,7 @@ class Hud(QWidget):
         now = time.perf_counter()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        t = self.t
         if self.toast:
             text, color, until = self.toast
             if now > until:
@@ -419,86 +492,91 @@ class Hud(QWidget):
                 p.setOpacity(max(0.0, min(1.0, (until - now) / 0.4)))
                 r = QRectF(self.width() / 2 - 110, self.height() * 0.08, 220, 40)
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor(10, 12, 18, 200))
+                p.setBrush(qc(t["meter_bg"], 200))
                 p.drawRoundedRect(r, 20, 20)
-                p.setFont(QFont(FONT, 12, QFont.DemiBold))
+                p.setFont(QFont(t["font"], 12, QFont.DemiBold))
                 p.setPen(QColor(color))
                 p.drawText(r, Qt.AlignCenter, text)
                 p.setOpacity(1.0)
         if self.t0 is not None and self.released is not None and now > self.fade_until:
             self.t0 = None
-        if self.t0 is None:
+        if self.t0 is None and not self.demo:
             if not self.toast:
                 self.tick.stop()
             p.end()
             return
-        if self.released is not None:
-            p.setOpacity(max(0.0, min(1.0, (self.fade_until - now) / 0.5)))
 
+        if self.t0 is None:   # demo: a finished shot, 12 ms late
+            released, cue_at = self.s.target_s + 0.012, now - 1
+        else:
+            released, cue_at = self.released, self.cue_at
+            if released is not None:
+                p.setOpacity(max(0.0, min(1.0, (self.fade_until - now) / 0.5)))
+
+        W, H = t["meter_width"], t["meter_height"]
         span = max(self.s.target_s * 1.35, 0.25)
-        elapsed = self.released if self.released is not None else now - self.t0
+        elapsed = released if released is not None else now - self.t0
         frac = min(elapsed / span, 1.0)
         tgt = self.s.target_s / span
         win = 0.015 / span
+        bar = QRectF(self.width() / 2 - W / 2, self.height() * t["meter_y"] / 100, W, H)
+        rad = H / 2
 
-        cx = self.width() / 2
-        top = self.height() * self.meter_y
-        bar = QRectF(cx - self.W / 2, top, self.W, self.H)
-
-        # backdrop
+        # box behind the meter
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(10, 12, 18, 170))
-        p.drawRoundedRect(bar.adjusted(-14, -12, 14, 34), 14, 14)
+        p.setBrush(qc(t["meter_bg"], int(255 * t["meter_bg_opacity"] / 100)))
+        p.drawRoundedRect(bar.adjusted(-14, -12, 14, 18 + t["font_size"] * 1.4), 14, 14)
 
-        # track
+        # track and green zone
         p.setBrush(QColor(255, 255, 255, 28))
-        p.drawRoundedRect(bar, self.H / 2, self.H / 2)
-
-        # green window around the target (+/- 15 ms)
-        p.setBrush(QColor(43, 228, 122, 70))
-        p.drawRect(QRectF(bar.left() + (tgt - win) * bar.width(), bar.top(), 2 * win * bar.width(), bar.height()))
+        p.drawRoundedRect(bar, rad, rad)
+        p.setBrush(qc(t["meter_zone"], 90))
+        p.drawRect(QRectF(bar.left() + (tgt - win) * W, bar.top(), 2 * win * W, H))
 
         # fill
-        hot = self.cue_at is not None and self.s.flash
-        fill = QRectF(bar.left(), bar.top(), max(bar.height(), frac * bar.width()), bar.height())
+        hot = cue_at is not None and self.s.flash
+        fill = QRectF(bar.left(), bar.top(), max(H, frac * W), H)
         g = QLinearGradient(fill.topLeft(), fill.topRight())
         if hot:
-            g.setColorAt(0, QColor("#1FB862"))
-            g.setColorAt(1, QColor(ACCENT))
+            g.setColorAt(0, qc(t["accent"]).darker(130))
+            g.setColorAt(1, qc(t["accent"]))
         else:
-            g.setColorAt(0, QColor(255, 255, 255, 90))
-            g.setColorAt(1, QColor(255, 255, 255, 210))
+            g.setColorAt(0, qc(t["meter_fill"], 90))
+            g.setColorAt(1, qc(t["meter_fill"], 210))
         clip = QPainterPath()
-        clip.addRoundedRect(bar, self.H / 2, self.H / 2)
+        clip.addRoundedRect(bar, rad, rad)
         p.setClipPath(clip)
         p.setBrush(g)
         p.drawRect(fill)
         p.setClipping(False)
 
         # glow pulse at the cue
-        if hot and self.released is None:
-            a = max(0.0, 1 - (now - self.cue_at) / 0.25)
+        if hot and released is None:
+            a = max(0.0, 1 - (now - cue_at) / 0.25)
             if a > 0:
-                p.setPen(QPen(QColor(43, 228, 122, int(200 * a)), 3))
+                p.setPen(QPen(qc(t["accent"], int(200 * a)), 3))
                 p.setBrush(Qt.NoBrush)
-                p.drawRoundedRect(bar.adjusted(-4, -4, 4, 4), self.H / 2 + 4, self.H / 2 + 4)
+                p.drawRoundedRect(bar.adjusted(-4, -4, 4, 4), rad + 4, rad + 4)
 
         # target tick
-        tx = bar.left() + tgt * bar.width()
-        p.setPen(QPen(QColor(TEXT), 2))
+        tx = bar.left() + tgt * W
+        p.setPen(QPen(qc(t["text"]), 2))
         p.drawLine(int(tx), int(bar.top() - 5), int(tx), int(bar.bottom() + 5))
 
         # result
-        if self.released is not None:
-            diff = (self.released - self.s.target_s) * 1000
-            col = QColor(ACCENT if abs(diff) <= 15 else WARN if abs(diff) <= 40 else BAD)
-            rx = bar.left() + frac * bar.width()
+        if released is not None:
+            diff = (released - self.s.target_s) * 1000
+            col = qc(t["accent"] if abs(diff) <= 15 else WARN if abs(diff) <= 40 else BAD)
+            rx = bar.left() + frac * W
             p.setPen(QPen(col, 3))
             p.drawLine(int(rx), int(bar.top() - 7), int(rx), int(bar.bottom() + 7))
             word = "PERFECT" if abs(diff) <= 5 else ("LATE" if diff > 0 else "EARLY")
-            txt = f"{self.released:.3f}s   {word}" + ("" if word == "PERFECT" else f" {abs(diff):.0f} ms")
-            p.setFont(QFont(FONT, 11, QFont.DemiBold))
-            p.drawText(QRectF(bar.left(), bar.bottom() + 6, bar.width(), 22), Qt.AlignCenter, txt)
+            txt = f"{released:.3f}s   {word}" + ("" if word == "PERFECT" else f" {abs(diff):.0f} ms")
+            f = QFont(t["font"])
+            f.setPixelSize(t["font_size"] + 2)
+            f.setWeight(QFont.DemiBold)
+            p.setFont(f)
+            p.drawText(QRectF(bar.left() - 14, bar.bottom() + 6, W + 28, t["font_size"] * 1.8), Qt.AlignCenter, txt)
         p.end()
 
 
@@ -515,31 +593,47 @@ def restart_as_admin():
         QApplication.quit()
 
 
-QSS = f"""
-* {{ font-family: "{FONT}", "Segoe UI", sans-serif; color: {TEXT}; }}
-#card {{ background: rgba(14,16,22,232); border: 1px solid rgba(255,255,255,22); border-radius: 18px; }}
-QLabel#title {{ font-size: 12px; font-weight: 700; letter-spacing: 3px; color: {MUTED}; }}
-QLabel#big {{ font-size: 44px; font-weight: 600; }}
-QLabel#unit {{ font-size: 16px; color: {MUTED}; padding-bottom: 8px; }}
-QLabel#cap {{ font-size: 11px; font-weight: 600; letter-spacing: 1.5px; color: {MUTED}; }}
-QLabel#status {{ font-size: 12px; color: {MUTED}; }}
-QLabel#hint {{ font-size: 11px; color: #5D6574; }}
+def build_qss(t):
+    f, acc, txt, mut = t["font_size"], t["accent"], t["text"], t["muted"]
+    r = t["radius"]
+    br = max(2, min(12, r * 10 // 18))     # control radius follows the panel radius
+    return f"""
+* {{ font-family: "{t['font']}", "Segoe UI", sans-serif; color: {txt}; font-size: {f}px; }}
+#card {{ background: {rgba(t['panel_bg'], int(255 * t['panel_opacity'] / 100))};
+        border: 1px solid rgba(255,255,255,22); border-radius: {r}px; }}
+QLabel#title {{ font-size: {f - 1}px; font-weight: 700; letter-spacing: 3px; color: {mut}; }}
+QLabel#big {{ font-size: {round(f * 3.4)}px; font-weight: 600; }}
+QLabel#unit {{ font-size: {f + 3}px; color: {mut}; padding-bottom: 8px; }}
+QLabel#cap {{ font-size: {f - 2}px; font-weight: 600; letter-spacing: 1.5px; color: {mut}; }}
+QLabel#status {{ font-size: {f - 1}px; color: {mut}; }}
+QLabel#hint {{ font-size: {f - 2}px; color: {rgba(mut, 150)}; }}
+QLabel#val {{ font-size: {f - 1}px; color: {mut}; min-width: 52px; }}
 QPushButton {{ background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,18);
-              border-radius: 10px; padding: 7px 12px; font-size: 13px; }}
+              border-radius: {br}px; padding: 7px 12px; }}
 QPushButton:hover {{ background: rgba(255,255,255,30); }}
 QPushButton:pressed {{ background: rgba(255,255,255,8); }}
 QPushButton#round {{ border-radius: 20px; min-width: 40px; max-width: 40px; min-height: 40px; max-height: 40px;
-                    padding: 0; font-size: 20px; font-weight: 600; }}
-QPushButton#seg {{ border-radius: 8px; padding: 6px 0; min-width: 38px; font-weight: 600; }}
-QPushButton#seg:checked, QPushButton#pill:checked {{ background: {ACCENT}; color: #06140C; border-color: {ACCENT}; }}
-QPushButton#pill {{ border-radius: 10px; padding: 6px 10px; min-width: 52px; }}
-QPushButton#close {{ background: transparent; border: none; color: {MUTED}; font-size: 16px; padding: 2px 6px; }}
-QPushButton#close:hover {{ color: {TEXT}; }}
-QComboBox, QSpinBox {{ background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,20);
-              border-radius: 10px; padding: 4px 10px; min-height: 26px; font-size: 13px; }}
+                    padding: 0; font-size: {f + 7}px; font-weight: 600; }}
+QPushButton#seg {{ border-radius: {max(2, br - 2)}px; padding: 6px 0; min-width: 38px; font-weight: 600; }}
+QPushButton#tab {{ border: none; background: transparent; color: {mut}; font-weight: 700;
+                  letter-spacing: 2px; padding: 6px 4px; border-radius: 0; border-bottom: 2px solid transparent; }}
+QPushButton#tab:checked {{ color: {txt}; border-bottom: 2px solid {acc}; }}
+QPushButton#seg:checked, QPushButton#pill:checked {{ background: {acc}; color: {on_color(acc)}; border-color: {acc}; }}
+QPushButton#pill {{ padding: 6px 10px; min-width: 52px; }}
+QPushButton#close {{ background: transparent; border: none; color: {mut}; font-size: {f + 3}px; padding: 2px 6px; }}
+QPushButton#close:hover {{ color: {txt}; }}
+QPushButton#swatch {{ min-width: 34px; max-width: 34px; min-height: 22px; max-height: 22px; padding: 0;
+                     border: 2px solid rgba(255,255,255,40); border-radius: 6px; }}
+QComboBox, QSpinBox, QLineEdit, QFontComboBox {{ background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,20);
+              border-radius: {br}px; padding: 4px 10px; min-height: 26px; }}
 QComboBox::drop-down {{ border: none; width: 22px; }}
-QComboBox QAbstractItemView {{ background: #161922; border: 1px solid #2A2F3A; selection-background-color: #1d3a2a; }}
+QComboBox QAbstractItemView {{ background: {t['panel_bg']}; border: 1px solid rgba(255,255,255,30);
+              selection-background-color: {rgba(acc, 70)}; }}
 QSpinBox::up-button, QSpinBox::down-button {{ width: 0; }}
+QSlider::groove:horizontal {{ height: 4px; background: rgba(255,255,255,30); border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {acc}; border-radius: 2px; }}
+QSlider::handle:horizontal {{ background: {txt}; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }}
+QToolTip {{ background: {t['panel_bg']}; color: {txt}; border: 1px solid rgba(255,255,255,40); }}
 """
 
 
@@ -548,14 +642,13 @@ def dot(color):
 
 
 class Panel(QWidget):
-    def __init__(self, cfg, s, hud):
+    def __init__(self, cfg, s, hud, theme):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.cfg, self.s, self.hud = cfg, s, hud
+        self.cfg, self.s, self.hud, self.t = cfg, s, hud, theme
         self.game = None
         self.dragged = False
         self._drag = None
-        self.setStyleSheet(QSS)
 
         card = QFrame(self, objectName="card")
         card.setGraphicsEffect(QGraphicsDropShadowEffect(card, blurRadius=40, offset=QPoint(0, 10),
@@ -563,9 +656,11 @@ class Panel(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(20, 14, 20, 26)
         outer.addWidget(card)
+        outer.setSizeConstraint(QLayout.SetFixedSize)   # panel always hugs the visible tab
+        card.setFixedWidth(400)
         v = QVBoxLayout(card)
         v.setContentsMargins(20, 16, 20, 16)
-        v.setSpacing(12)
+        v.setSpacing(10)
 
         # header
         hdr = QHBoxLayout()
@@ -578,7 +673,40 @@ class Panel(QWidget):
         hdr.addWidget(x)
         v.addLayout(hdr)
 
-        # big release time
+        # tabs
+        tabs = QHBoxLayout()
+        tabs.setSpacing(18)
+        self.tab_group = QButtonGroup(self)
+        for i, name in enumerate(("TIMER", "THEME")):
+            b = QPushButton(name, objectName="tab", checkable=True)
+            b.setChecked(i == 0)
+            self.tab_group.addButton(b, i)
+            tabs.addWidget(b)
+        tabs.addStretch()
+        v.addLayout(tabs)
+        self.pages = [self._timer_page(), self._theme_page()]   # only the active tab is shown
+        for pg in self.pages:
+            v.addWidget(pg)
+        self.tab = 0
+        self.tab_group.idClicked.connect(self.set_tab)
+        v.addWidget(QLabel("HOME  panel   ·   END  overlay on / off   ·   drag to move",
+                           objectName="hint", alignment=Qt.AlignCenter))
+
+        self.sync_enabled()
+        self.refresh_windows()
+        self.show_value()
+        self.set_pad(None)
+        self.apply_theme()
+        self.set_tab(0)
+
+    # ---------------------------------------------------------------- timer tab
+    def _timer_page(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 4, 0, 0)
+        v.setSpacing(10)
+        s = self.s
+
         big = QHBoxLayout()
         big.addWidget(QPushButton("−", objectName="round", clicked=lambda: self.nudge(-0.005)))
         big.addStretch()
@@ -592,19 +720,6 @@ class Panel(QWidget):
         v.addWidget(self.last)
         v.addWidget(self._sep())
 
-        # jumper profiles
-        v.addWidget(QLabel("JUMPER", objectName="cap"))
-        row = QHBoxLayout()
-        self.prof = QComboBox(editable=True)
-        self.prof.addItems(list(cfg["profiles"]))
-        self.prof.setCurrentText(cfg["active"])
-        self.prof.activated.connect(self.select_profile)
-        row.addWidget(self.prof, 1)
-        row.addWidget(QPushButton("Save", clicked=self.save_profile))
-        row.addWidget(QPushButton("Delete", clicked=self.delete_profile))
-        v.addLayout(row)
-
-        # shoot button
         v.addWidget(QLabel("SHOOT BUTTON", objectName="cap"))
         row = QHBoxLayout()
         row.setSpacing(6)
@@ -617,7 +732,6 @@ class Panel(QWidget):
         self.btn_group.buttonClicked.connect(lambda b: self.set_attr("button", b.text()))
         v.addLayout(row)
 
-        # offset + cue toggles
         row = QHBoxLayout()
         col = QVBoxLayout()
         col.addWidget(QLabel("LAG OFFSET", objectName="cap"))
@@ -635,9 +749,8 @@ class Panel(QWidget):
         col.addWidget(self.hold)
         row.addLayout(col)
         v.addLayout(row)
-        row = QHBoxLayout()
-        col = QVBoxLayout()
-        col.addWidget(QLabel("CUE", objectName="cap"))
+
+        v.addWidget(QLabel("CUE", objectName="cap"))
         tg = QHBoxLayout()
         for key, label in (("sound", "Sound"), ("flash", "Flash")):
             b = QPushButton(label, objectName="pill", checkable=True)
@@ -646,16 +759,14 @@ class Panel(QWidget):
             tg.addWidget(b)
         tg.addWidget(QPushButton("Test", objectName="pill", clicked=self.test_cue))
         tg.addStretch()
-        self.on_btn = QPushButton(objectName="pill", checkable=True, clicked=lambda: self.set_enabled(self.on_btn.isChecked()))
+        self.on_btn = QPushButton(objectName="pill", checkable=True,
+                                  clicked=lambda: self.set_enabled(self.on_btn.isChecked()))
         self.on_btn.setToolTip("END turns the overlay on / off without opening this panel")
         self.on_btn.setMinimumWidth(112)
         tg.addWidget(self.on_btn)
-        col.addLayout(tg)
-        row.addLayout(col)
-        v.addLayout(row)
+        v.addLayout(tg)
         v.addWidget(self._sep())
 
-        # game window
         v.addWidget(QLabel("GAME WINDOW", objectName="cap"))
         row = QHBoxLayout()
         self.win = QComboBox()
@@ -671,13 +782,166 @@ class Panel(QWidget):
         self.admin_btn = QPushButton("Restart as admin", objectName="pill", clicked=restart_as_admin)
         self.admin_btn.hide()
         v.addWidget(self.admin_btn)
-        v.addWidget(QLabel("HOME  panel   ·   END  overlay on / off   ·   drag to move", objectName="hint", alignment=Qt.AlignCenter))
+        return page
 
-        self.sync_enabled()
-        self.setFixedWidth(420)
-        self.refresh_windows()
-        self.show_value()
-        self.set_pad(None)
+    # ---------------------------------------------------------------- theme tab
+    def _theme_page(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 4, 0, 0)
+        v.setSpacing(10)
+
+        # saved themes
+        v.addWidget(QLabel("SAVED THEMES", objectName="cap"))
+        row = QHBoxLayout()
+        self.theme_box = QComboBox(editable=True)
+        self.theme_box.lineEdit().setPlaceholderText("Theme name")
+        self.theme_box.activated.connect(lambda _: self.load_theme())
+        row.addWidget(self.theme_box, 1)
+        row.addWidget(QPushButton("Load", clicked=self.load_theme))
+        row.addWidget(QPushButton("Save", clicked=self.save_theme))
+        v.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QPushButton("Reset to default", clicked=self.reset_theme))
+        folder = QPushButton("Open themes folder", clicked=self.open_theme_folder)
+        folder.setToolTip(THEMES_DIR)
+        row.addWidget(folder)
+        v.addLayout(row)
+        self.theme_msg = QLabel(objectName="status")
+        v.addWidget(self.theme_msg)
+        v.addWidget(self._sep())
+
+        # colors: two per row
+        v.addWidget(QLabel("COLORS", objectName="cap"))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        self.swatches = {}
+        for i, (key, label) in enumerate(THEME_COLORS):
+            sw = QPushButton(objectName="swatch", clicked=lambda _=False, k=key: self.pick_color(k))
+            sw.setCursor(Qt.PointingHandCursor)
+            self.swatches[key] = sw
+            r, c = divmod(i, 2)
+            grid.addWidget(sw, r, c * 2)
+            grid.addWidget(QLabel(label), r, c * 2 + 1)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        v.addLayout(grid)
+        v.addWidget(self._sep())
+
+        # sizes
+        v.addWidget(QLabel("LOOK & LAYOUT", objectName="cap"))
+        grid = QGridLayout()
+        grid.setVerticalSpacing(6)
+        self.sliders = {}
+        for i, (key, label, lo, hi, unit) in enumerate(THEME_SLIDERS):
+            sl = QSlider(Qt.Horizontal, minimum=lo, maximum=hi)
+            val = QLabel(objectName="val", alignment=Qt.AlignRight | Qt.AlignVCenter)
+            sl.valueChanged.connect(lambda x, k=key, u=unit, lab=val: self.set_theme_value(k, x, lab, u))
+            self.sliders[key] = (sl, val, unit)
+            grid.addWidget(QLabel(label), i, 0)
+            grid.addWidget(sl, i, 1)
+            grid.addWidget(val, i, 2)
+        grid.setColumnStretch(1, 1)
+        v.addLayout(grid)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Font"))
+        self.font_box = QFontComboBox()
+        self.font_box.currentFontChanged.connect(lambda f: self.set_theme_value("font", f.family()))
+        row.addWidget(self.font_box, 1)
+        v.addLayout(row)
+        v.addWidget(QLabel("Changes show live on the panel and the meter over the game.",
+                           objectName="hint", alignment=Qt.AlignCenter))
+        self.refresh_theme_list()
+        return page
+
+    def set_tab(self, i):
+        self.tab = i
+        self.tab_group.button(i).setChecked(True)
+        for j, pg in enumerate(self.pages):
+            pg.setVisible(j == i)
+        self.hud.set_demo(i == 1 and self.isVisible())
+
+    def sync_theme_controls(self):
+        for key, sw in self.swatches.items():
+            sw.setStyleSheet(f"background: {self.t[key]};")
+        for key, (sl, lab, unit) in self.sliders.items():
+            sl.blockSignals(True)
+            sl.setValue(self.t[key])
+            sl.blockSignals(False)
+            lab.setText(f"{self.t[key]} {unit}")
+        self.font_box.blockSignals(True)
+        self.font_box.setCurrentFont(QFont(self.t["font"]))
+        self.font_box.blockSignals(False)
+
+    def apply_theme(self, save=True):
+        self.setStyleSheet(build_qss(self.t))
+        self.sync_theme_controls()
+        self.hud.update()
+        self.adjustSize()
+        if save:
+            self.cfg["theme"] = dict(self.t)
+            save_config(self.cfg)
+
+    def set_theme_value(self, key, val, label=None, unit=""):
+        self.t[key] = val
+        if label is not None:
+            label.setText(f"{val} {unit}")
+        self.apply_theme()
+
+    def pick_color(self, key):
+        old = self.t[key]
+        dlg = QColorDialog(QColor(old))
+        dlg.setWindowTitle("Pick a color")
+        dlg.setWindowFlag(Qt.WindowStaysOnTopHint)
+        dlg.setOption(QColorDialog.DontUseNativeDialog)
+        dlg.currentColorChanged.connect(lambda c: self.set_theme_value(key, c.name().upper()))
+        if dlg.exec() != QDialog.Accepted:
+            self.set_theme_value(key, old)
+
+    def refresh_theme_list(self, select=""):
+        self.theme_box.clear()
+        self.theme_box.addItems(list_themes())
+        self.theme_box.setCurrentText(select)
+
+    def save_theme(self):
+        name = "".join(ch for ch in self.theme_box.currentText().strip() if ch not in '\\/:*?"<>|')
+        if not name:
+            self.theme_msg.setText(f"{dot(WARN)} Type a name for the theme first.")
+            return
+        try:
+            os.makedirs(THEMES_DIR, exist_ok=True)
+            with open(os.path.join(THEMES_DIR, name + ".json"), "w", encoding="utf-8") as f:
+                json.dump(self.t, f, indent=2)
+        except OSError as e:
+            self.theme_msg.setText(f"{dot(BAD)} Couldn't save: {e.strerror}")
+            return
+        self.refresh_theme_list(name)
+        self.theme_msg.setText(f"{dot(self.t['accent'])} Saved themes/{name}.json")
+
+    def load_theme(self):
+        name = self.theme_box.currentText().strip()
+        try:
+            with open(os.path.join(THEMES_DIR, name + ".json"), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            self.theme_msg.setText(f"{dot(WARN)} No theme called '{name}'.")
+            return
+        self.t.clear()
+        self.t.update(clean_theme(data))
+        self.apply_theme()
+        self.theme_msg.setText(f"{dot(self.t['accent'])} Loaded {name}")
+
+    def reset_theme(self):
+        self.t.clear()
+        self.t.update(DEFAULT_THEME)
+        self.apply_theme()
+        self.theme_msg.setText(f"{dot(self.t['accent'])} Back to the default look")
+
+    def open_theme_folder(self):
+        os.makedirs(THEMES_DIR, exist_ok=True)
+        if IS_WIN:
+            os.startfile(THEMES_DIR)
 
     @staticmethod
     def _sep():
@@ -686,7 +950,7 @@ class Panel(QWidget):
         f.setStyleSheet("background: rgba(255,255,255,18);")
         return f
 
-    # settings
+    # ---------------------------------------------------------------- settings
     def show_value(self):
         self.big.setText(f"{self.s.target_s:.3f}")
 
@@ -697,33 +961,9 @@ class Panel(QWidget):
 
     def nudge(self, d):
         self.s.target_s = round(min(2.0, max(0.05, self.s.target_s + d)), 3)
-        self.cfg["profiles"][self.cfg["active"]] = self.s.target_s
+        self.cfg["release"] = self.s.target_s
         save_config(self.cfg)
         self.show_value()
-
-    def select_profile(self, *_):
-        name = self.prof.currentText()
-        if name in self.cfg["profiles"]:
-            self.cfg["active"] = name
-            self.s.target_s = self.cfg["profiles"][name]
-            save_config(self.cfg)
-            self.show_value()
-
-    def save_profile(self):
-        name = self.prof.currentText().strip() or "Default"
-        self.cfg["profiles"][name] = self.s.target_s
-        self.cfg["active"] = name
-        if self.prof.findText(name) < 0:
-            self.prof.addItem(name)
-        save_config(self.cfg)
-
-    def delete_profile(self):
-        name = self.prof.currentText()
-        if name in self.cfg["profiles"] and len(self.cfg["profiles"]) > 1:
-            del self.cfg["profiles"][name]
-            self.prof.removeItem(self.prof.findText(name))
-            self.prof.setCurrentIndex(0)
-            self.select_profile()
 
     def test_cue(self):
         """Play a demo of the meter: fill, cue, and a perfect release."""
@@ -741,28 +981,28 @@ class Panel(QWidget):
     def set_enabled(self, on):
         self.set_attr("enabled", on)
         self.sync_enabled()
-        self.hud.show_toast("SHOT TIMER  ON" if on else "SHOT TIMER  OFF", ACCENT if on else MUTED)
+        self.hud.show_toast("SHOT TIMER  ON" if on else "SHOT TIMER  OFF", self.t["accent"] if on else self.t["muted"])
 
     def sync_enabled(self):
         self.on_btn.setChecked(self.s.enabled)
         self.on_btn.setText("Overlay ON" if self.s.enabled else "Overlay OFF")
 
-    # status
+    # ---------------------------------------------------------------- status
     def set_pad(self, idx):
         if XINPUT is None and not PREVIEW:
             self.pad_lbl.setText(f"{dot(BAD)} XInput missing")
         elif idx is None and not PREVIEW:
             self.pad_lbl.setText(f"{dot(WARN)} No controller")
         else:
-            self.pad_lbl.setText(f"{dot(ACCENT)} Controller")
+            self.pad_lbl.setText(f"{dot(self.t['accent'])} Controller")
 
     def show_result(self, dur):
         diff = (dur - self.s.target_s) * 1000
-        col = ACCENT if abs(diff) <= 15 else WARN if abs(diff) <= 40 else BAD
+        col = self.t["accent"] if abs(diff) <= 15 else WARN if abs(diff) <= 40 else BAD
         word = "late" if diff > 0 else "early"
         self.last.setText(f'Last: <b style="color:{col}">{dur:.3f}s</b>  ({abs(diff):.0f} ms {word})')
 
-    # game window
+    # ---------------------------------------------------------------- game window
     def refresh_windows(self):
         cur = self.cfg.get("window_exe", "")
         self.win.clear()
@@ -793,10 +1033,11 @@ class Panel(QWidget):
         g, note = find_game(self.cfg.get("window_exe", "")) if IS_WIN else (None, "")
         self.game = g
         need_admin = False
+        ok = self.t["accent"]
         if g:
             self.hud.place(g["rect"])
             name = g["exe"] or g["title"]
-            msg = f'{dot(ACCENT)} Attached to {name}  ·  {g["rect"][2]}×{g["rect"][3]}'
+            msg = f'{dot(ok)} Attached to {name}  ·  {g["rect"][2]}×{g["rect"][3]}'
             if g["minimized"]:
                 msg = f"{dot(WARN)} {name} is minimized. Switch back to the game."
             if IS_WIN and not is_admin() and is_elevated(g["pid"]) is not False:
@@ -824,12 +1065,14 @@ class Panel(QWidget):
     def toggle(self):
         if self.isVisible():
             self.hide()
+            self.hud.set_demo(False)
             if IS_WIN and self.game:
                 user32.SetForegroundWindow(self.game["hwnd"])
         else:
             self.refresh_windows()
             self.move_to_game()
             self.show()
+            self.hud.set_demo(self.tab == 1)
             self.raise_()
             self.activateWindow()
 
@@ -854,9 +1097,9 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     cfg = load_config()
     s = Settings(cfg)
-    hud = Hud(s)
-    hud.meter_y = cfg.get("meter_y", 0.62)
-    panel = Panel(cfg, s, hud)
+    theme = clean_theme(cfg.get("theme"))
+    hud = Hud(s, theme)
+    panel = Panel(cfg, s, hud, theme)
     timer = Timer(s)
 
     def pump():
@@ -896,17 +1139,14 @@ def preview(app, panel, hud):
     out = PREVIEW
     panel.show_result(0.428)
     hud.place((0, 0, 700, 200))
-    hud.meter_y = 0.3
-    t = time.perf_counter()
-    hud.on_press(t - 0.428)
-    hud.on_cue(t - 0.02)
-    hud.on_release(0.428)
+    hud.t["meter_y"] = 30
     app.processEvents()
     panel.grab().save(os.path.join(out, "panel.png"))
-    hud.grab().save(os.path.join(out, "meter_result.png"))
-    hud.on_press(time.perf_counter() - 0.3)
+    panel.set_tab(1)
+    hud.set_demo(True)
     app.processEvents()
-    hud.grab().save(os.path.join(out, "meter_filling.png"))
+    panel.grab().save(os.path.join(out, "panel_theme.png"))
+    hud.grab().save(os.path.join(out, "meter_result.png"))
 
 
 if __name__ == "__main__":
