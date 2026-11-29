@@ -1142,7 +1142,10 @@ class Panel(QWidget):
         col.addWidget(QLabel("TAP FILTER", objectName="cap"))
         self.hold = QSpinBox(minimum=0, maximum=300, singleStep=10, suffix=" ms", value=s.hold_ms)
         self.hold.valueChanged.connect(lambda val: self.set_attr("hold_ms", val))
-        self.hold.setToolTip("Presses shorter than this (steals, passes) never show the meter")
+        self.hold.setToolTip(
+            "Presses shorter than this (steals, passes) never show the meter. "
+            "Xbox Macro / Auto-Release still fire at your release time even if it is shorter."
+        )
         col.addWidget(self.hold)
         row.addLayout(col)
         v.addLayout(row)
