@@ -156,7 +156,14 @@ class Timer(threading.Thread):
             pressed_at = 0.0
             fired = False
             last_pad = "init"
+            home_down = False
             while self.running:
+                # HOME key toggles the adjust panel (read only, nothing is sent to the game)
+                h = bool(ctypes.windll.user32.GetAsyncKeyState(VK_HOME) & 0x8000)
+                if h and not home_down:
+                    self.events.put(("toggle", None))
+                home_down = h
+
                 pad, buttons = read_buttons()
                 if pad != last_pad:
                     self.events.put(("pad", pad))
@@ -181,6 +188,46 @@ class Timer(threading.Thread):
                 time.sleep(0.001)
         finally:
             winmm.timeEndPeriod(1)
+
+
+# --------------------------------------------------------------------------- game window
+VK_HOME = 0x24
+GAME_TITLE_HINTS = ("NBA 2K27", "NBA2K27", "NBA 2K")
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+def find_game_window():
+    """Return (hwnd, (left, top, width, height)) of a visible window whose title
+    contains a 2K title hint, or (None, None). Only looks at window titles and positions."""
+    user32 = ctypes.windll.user32
+    found = []
+    EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def cb(hwnd, _):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        n = user32.GetWindowTextLengthW(hwnd)
+        if n:
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            title = buf.value
+            if any(h.lower() in title.lower() for h in GAME_TITLE_HINTS) and "shot timer" not in title.lower():
+                found.append(hwnd)
+                return False
+        return True
+
+    user32.EnumWindows(EnumProc(cb), 0)
+    if not found:
+        return None, None
+    r = RECT()
+    user32.GetWindowRect(ctypes.c_void_p(found[0]), ctypes.byref(r))
+    if r.right - r.left < 200 or user32.IsIconic(ctypes.c_void_p(found[0])):
+        return None, None
+    return found[0], (r.left, r.top, r.right - r.left, r.bottom - r.top)
 
 
 # --------------------------------------------------------------------------- flash overlay
@@ -213,6 +260,14 @@ class Flash(tk.Toplevel):
         self.configure(bg="#18e05a")
         make_click_through(self)
         self._hide_job = None
+        self._w, self._h = w, h
+
+    def place_on(self, rect):
+        """Centre the bar horizontally on the game window, a bit below the middle."""
+        left, top, width, height = rect
+        x = left + (width - self._w) // 2
+        y = top + int(height * 0.62)
+        self.geometry(f"{self._w}x{self._h}+{x}+{y}")
 
     def show(self, color="#18e05a", ms=140):
         self.configure(bg=color)
@@ -228,8 +283,13 @@ class App(tk.Tk):
         super().__init__()
         self.cfg = load_config()
         self.title("Shot Timer")
+        self.overrideredirect(True)          # no title bar: it sits on the game like an in-game panel
         self.attributes("-topmost", True)
+        self.attributes("-alpha", 0.93)
         self.resizable(False, False)
+        self.panel_visible = True
+        self.game_hwnd = None
+        self.game_rect = None
 
         # values read by the timing thread (plain attributes, set from the UI thread)
         self.target_s = self.cfg["profiles"][self.cfg["active"]]
@@ -243,6 +303,7 @@ class App(tk.Tk):
         self.timer = Timer(self)
         self.timer.start()
         self.after(4, self._pump)
+        self.after(100, self._track_game)
         self.protocol("WM_DELETE_WINDOW", self._quit)
 
     # ---- UI
@@ -260,8 +321,12 @@ class App(tk.Tk):
 
         ttk.Label(f, text="Release time (s)").grid(row=1, column=0, sticky="w", **pad)
         self.release_var = tk.StringVar(value=f"{self.target_s:.3f}".rstrip("0").rstrip("."))
-        e = ttk.Entry(f, textvariable=self.release_var, width=8)
-        e.grid(row=1, column=1, sticky="w", **pad)
+        rf = ttk.Frame(f)
+        rf.grid(row=1, column=1, sticky="w", **pad)
+        ttk.Button(rf, text="-", width=2, command=lambda: self._nudge(-0.005)).pack(side="left")
+        e = ttk.Entry(rf, textvariable=self.release_var, width=7, justify="center")
+        e.pack(side="left", padx=2)
+        ttk.Button(rf, text="+", width=2, command=lambda: self._nudge(0.005)).pack(side="left")
         e.bind("<Return>", lambda ev: self._apply())
         ttk.Button(f, text="Save profile", command=self._save_profile).grid(row=1, column=2, **pad)
 
@@ -291,6 +356,64 @@ class App(tk.Tk):
         self.last_label.grid(row=7, column=0, columnspan=3, sticky="w", **pad)
         self.status = ttk.Label(f, text="", foreground="#b00")
         self.status.grid(row=8, column=0, columnspan=3, sticky="w", **pad)
+        self.game_label = ttk.Label(f, text="Game window: looking...")
+        self.game_label.grid(row=9, column=0, columnspan=3, sticky="w", **pad)
+        ttk.Label(f, text="HOME shows / hides this panel", foreground="#666").grid(
+            row=10, column=0, columnspan=2, sticky="w", **pad)
+        ttk.Button(f, text="Quit", command=self._quit).grid(row=10, column=2, **pad)
+
+        # drag the panel by any empty area
+        f.bind("<ButtonPress-1>", self._drag_start)
+        f.bind("<B1-Motion>", self._drag_move)
+        self._dragged = False
+
+    # ---- overlay behaviour
+    def _drag_start(self, ev):
+        self._dx, self._dy = ev.x_root - self.winfo_x(), ev.y_root - self.winfo_y()
+
+    def _drag_move(self, ev):
+        self._dragged = True
+        self.geometry(f"+{ev.x_root - self._dx}+{ev.y_root - self._dy}")
+
+    def _place_panel(self):
+        if self.game_rect and not self._dragged:
+            left, top, _, _ = self.game_rect
+            self.geometry(f"+{left + 24}+{top + 48}")
+
+    def _track_game(self):
+        """Follow the game window: keep the cue bar and panel positioned on it."""
+        hwnd, rect = find_game_window()
+        if rect != self.game_rect or hwnd != self.game_hwnd:
+            self.game_hwnd, self.game_rect = hwnd, rect
+            if rect:
+                self.flash.place_on(rect)
+                self._place_panel()
+                self.game_label.config(text="Game window: attached")
+            else:
+                self.game_label.config(text="Game window: not found (using screen centre)")
+        self.after(500, self._track_game)
+
+    def toggle_panel(self):
+        if self.panel_visible:
+            self._apply()
+            self.withdraw()
+            self.panel_visible = False
+            if self.game_hwnd:  # hand focus back to the game
+                ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(self.game_hwnd))
+        else:
+            self.deiconify()
+            self._place_panel()
+            self.lift()
+            self.attributes("-topmost", True)
+            self.focus_force()
+            self.panel_visible = True
+
+    def _nudge(self, delta):
+        parsed = self._parse()
+        if parsed is None:
+            return
+        self.release_var.set(f"{max(0.05, parsed[0] + delta):.3f}".rstrip("0").rstrip("."))
+        self._apply()
 
     # ---- actions
     def _parse(self):
@@ -314,6 +437,7 @@ class App(tk.Tk):
         if parsed is None:
             return
         self.target_s, self.offset_ms = parsed
+        self.cfg["profiles"][self.cfg["active"]] = self.target_s  # keep the active jumper in sync
         self.button = self.button_var.get()
         self.sound = self.sound_var.get()
         self.flash_on = self.flash_var.get()
@@ -359,7 +483,9 @@ class App(tk.Tk):
         try:
             while True:
                 kind, val = self.timer.events.get_nowait()
-                if kind == "cue" and self.flash_on:
+                if kind == "toggle":
+                    self.toggle_panel()
+                elif kind == "cue" and self.flash_on:
                     self.flash.show()
                 elif kind == "release":
                     diff_ms = (val - self.target_s) * 1000
