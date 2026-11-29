@@ -11,12 +11,15 @@ the game window. It finds the game by its process name (NBA2K27.exe) or a window
 It does not read or write game memory and does not inject into the game process.
 
 By default it only READS your controller and the HOME / END keys. Optional Auto-Release
-(off by default) can send a keyboard key-up at your release time for practice when shoot
-is bound to a keyboard key. It cannot release a physical gamepad button.
+and the standalone Xbox Macro (both off by default) are for offline / practice only:
+they mirror your Xbox pad through a ViGEm virtual controller and clear the shoot button
+at your release time. Keyboard KEYUP remains a fallback. HidHide is recommended so the
+game / Xbox Remote Play sees only the virtual pad.
 
-HOME shows / hides the settings panel.
+HOME shows / hides the full settings panel. Use --xbox-macro for the compact macro strip.
 """
 
+import argparse
 import ctypes
 from ctypes import wintypes
 import json
@@ -88,8 +91,9 @@ DEFAULT_CONFIG = {
     "enabled": True,           # END turns the overlay on / off
     "archetype": "custom",     # preset that can overwrite release
     "animation_speed": 1.0,    # multiplies release for the live target
-    "auto_release": False,     # opt-in: SendInput key-up at cue (keyboard shoot)
-    "keyboard_shoot": "X",     # which keyboard key Auto-Release releases
+    "auto_release": False,     # opt-in: ViGEm pad + keyboard release at cue (practice only)
+    "xbox_macro": False,       # standalone Xbox Macro path (same feeder backend)
+    "keyboard_shoot": "X",     # keyboard KEYUP fallback when Auto-Release / macro fires
     "theme": {},               # look of the panel and meter, see DEFAULT_THEME
 }
 
@@ -120,6 +124,7 @@ def load_config():
     except (TypeError, ValueError):
         cfg["animation_speed"] = 1.0
     cfg["auto_release"] = bool(cfg.get("auto_release", False))
+    cfg["xbox_macro"] = bool(cfg.get("xbox_macro", False))
     key = str(cfg.get("keyboard_shoot", "X")).upper()
     cfg["keyboard_shoot"] = key if key in KEYBOARD_SHOOT_KEYS else "X"
     return cfg
@@ -160,20 +165,47 @@ def _load_xinput():
 
 XINPUT = _load_xinput()
 
-
-def read_buttons():
+def read_pad_state(skip=frozenset()):
+    """Return (slot, gamepad_struct) for the first connected pad not in skip, or (None, None)."""
     if XINPUT is None:
-        return None, 0
+        return None, None
     st = XINPUT_STATE()
     for i in range(4):
+        if i in skip:
+            continue
         if XINPUT.XInputGetState(i, ctypes.byref(st)) == 0:
-            return i, st.Gamepad.wButtons
-    return None, 0
+            # Copy fields — the ctypes buffer is reused on the next call.
+            g = st.Gamepad
+            return i, XINPUT_GAMEPAD(g.wButtons, g.bLeftTrigger, g.bRightTrigger,
+                                     g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY)
+    return None, None
 
 
-# --------------------------------------------------------------------------- optional Auto-Release (keyboard SendInput)
-# Used only when auto_release is enabled: at the cue, send KEYUP for keyboard_shoot.
-# Cannot release a physical gamepad button; bind the same action to a keyboard key in-game.
+def read_buttons(skip=frozenset()):
+    idx, pad = read_pad_state(skip)
+    return idx, (pad.wButtons if pad else 0)
+
+
+def connected_pad_slots():
+    if XINPUT is None:
+        return set()
+    st = XINPUT_STATE()
+    return {i for i in range(4) if XINPUT.XInputGetState(i, ctypes.byref(st)) == 0}
+
+
+def remote_play_running():
+    """True if an Xbox Remote Play / cloud client process name is visible."""
+    if not IS_WIN:
+        return False
+    hints = ("xboxpcapp", "gamingservices", "xboxapp", "remoteplay", "xbox cloud")
+    for name in process_names().values():
+        low = name.lower()
+        if any(h in low for h in hints):
+            return True
+    return False
+
+
+# --------------------------------------------------------------------------- Auto-Release: keyboard fallback + ViGEm pad feeder
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
 
 
@@ -215,6 +247,167 @@ def effective_release(release, animation_speed):
         return min(2.0, max(0.05, float(release) * float(animation_speed)))
     except (TypeError, ValueError):
         return 0.41
+
+
+def hidhide_present():
+    """Best-effort: HidHide service or CLI on PATH / Program Files."""
+    if not IS_WIN:
+        return False
+    try:
+        import shutil
+        if shutil.which("HidHideCLI") or shutil.which("HidHideCLI.exe"):
+            return True
+    except Exception:
+        pass
+    for base in (os.environ.get("ProgramFiles", r"C:\Program Files"),
+                 os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")):
+        if os.path.isfile(os.path.join(base, "Nefarius Software Solutions", "HidHide", "x64", "HidHideCLI.exe")):
+            return True
+        if os.path.isfile(os.path.join(base, "Nefarius Software Solutions", "HidHide", "HidHideCLI.exe")):
+            return True
+    return False
+
+
+class PadFeeder:
+    """Mirror a physical XInput pad onto a ViGEm virtual Xbox 360 controller.
+
+    While suppress_shoot is set, the configured shoot button is cleared on the virtual
+    report even if the physical button is still held — that is pad Auto-Release.
+    Requires ViGEmBus on the machine. HidHide is recommended so games see only the virtual pad.
+    """
+
+    def __init__(self):
+        self.gamepad = None
+        self.virtual_slots = set()
+        self.physical_index = None
+        self.suppress_shoot = False
+        self.status = "off"          # off | ready | mirroring | error
+        self.detail = ""
+        self._lock = threading.Lock()
+        self._wanted = False
+
+    @property
+    def active(self):
+        return self.gamepad is not None
+
+    def set_wanted(self, on):
+        """Enable or disable the feeder from the UI / settings."""
+        with self._lock:
+            self._wanted = bool(on)
+            if not self._wanted:
+                self._shutdown_locked()
+            elif self.gamepad is None:
+                self._start_locked()
+
+    def _start_locked(self):
+        if not IS_WIN:
+            self.status, self.detail = "error", "Pad feeder needs Windows"
+            return
+        before = connected_pad_slots()
+        try:
+            import vgamepad as vg
+            self.gamepad = vg.VX360Gamepad()
+            self.gamepad.reset()
+            self.gamepad.update()
+        except Exception as e:
+            self.gamepad = None
+            self.status = "error"
+            msg = str(e)
+            if "VIGEM" in msg.upper() or "bus" in msg.lower() or "connect" in msg.lower():
+                self.detail = "Install ViGEmBus, then restart"
+            else:
+                self.detail = f"vgamepad: {msg[:80]}"
+            return
+        time.sleep(0.2)  # let XInput enumerate the virtual slot
+        after = connected_pad_slots()
+        self.virtual_slots = after - before
+        self.status = "ready"
+        self.detail = "ViGEm virtual pad ready"
+        if not self.virtual_slots:
+            self.detail += " · could not fingerprint virtual XInput slot (HidHide still recommended)"
+        if not hidhide_present():
+            self.detail += " · install HidHide so the game sees only the virtual pad"
+        if remote_play_running():
+            self.detail += " · Xbox Remote / cloud client detected"
+
+    def _shutdown_locked(self):
+        g = self.gamepad
+        self.gamepad = None
+        self.virtual_slots = set()
+        self.physical_index = None
+        self.suppress_shoot = False
+        self.status = "off"
+        self.detail = ""
+        if g is not None:
+            try:
+                g.reset()
+                g.update()
+            except Exception:
+                pass
+            try:
+                del g
+            except Exception:
+                pass
+
+    def force_release_shoot(self):
+        self.suppress_shoot = True
+
+    def clear_suppress(self):
+        self.suppress_shoot = False
+
+    def tick(self, shoot_button):
+        """Mirror physical → virtual once. Call from the timer thread while wanted."""
+        with self._lock:
+            if not self._wanted:
+                return None, 0
+            if self.gamepad is None:
+                self._start_locked()
+            if self.gamepad is None:
+                return None, 0
+            idx, pad = read_pad_state(self.virtual_slots)
+            if pad is None:
+                self.physical_index = None
+                self.status = "ready"
+                self.detail = "Waiting for Xbox controller"
+                try:
+                    self.gamepad.reset()
+                    self.gamepad.update()
+                except Exception:
+                    pass
+                return None, 0
+            self.physical_index = idx
+            mask = BUTTONS.get(shoot_button, 0x4000)
+            buttons = pad.wButtons
+            if self.suppress_shoot:
+                buttons &= ~mask
+            try:
+                # Direct report write — matches XInput layout; works even if vgamepad helpers differ.
+                report = self.gamepad.report
+                report.wButtons = buttons
+                report.bLeftTrigger = pad.bLeftTrigger
+                report.bRightTrigger = pad.bRightTrigger
+                report.sThumbLX = pad.sThumbLX
+                report.sThumbLY = pad.sThumbLY
+                report.sThumbRX = pad.sThumbRX
+                report.sThumbRY = pad.sThumbRY
+                self.gamepad.update()
+            except Exception as e:
+                self.status = "error"
+                self.detail = f"Feeder update failed: {e}"[:90]
+                return idx, pad.wButtons
+            self.status = "mirroring"
+            extra = " · shoot suppressed" if self.suppress_shoot else ""
+            rp = " · Remote Play" if remote_play_running() else ""
+            self.detail = f"Mirroring pad #{idx} → ViGEm{extra}{rp}"
+            return idx, pad.wButtons
+
+    def snapshot(self):
+        with self._lock:
+            return self.status, self.detail, self.active, hidhide_present()
+
+
+# Shared feeder used by Auto-Release and Xbox Macro.
+FEEDER = PadFeeder()
 
 
 # --------------------------------------------------------------------------- windows (titles, process names, rects only)
@@ -401,12 +594,21 @@ class Settings:
         self.enabled = cfg.get("enabled", True)
         self.archetype = cfg.get("archetype", "custom")
         self.auto_release = cfg.get("auto_release", False)
+        self.xbox_macro = cfg.get("xbox_macro", False)
         self.keyboard_shoot = cfg.get("keyboard_shoot", "X")
         self.sync_target()
+        self.sync_feeder()
 
     def sync_target(self):
         """Recompute the live cue target from release × animation speed."""
         self.target_s = effective_release(self.release, self.animation_speed)
+
+    def wants_auto(self):
+        """True when either full-panel Auto-Release or Xbox Macro should fire at cue."""
+        return bool(self.auto_release or self.xbox_macro)
+
+    def sync_feeder(self):
+        FEEDER.set_wanted(self.wants_auto())
 
 
 class Timer(threading.Thread):
@@ -419,7 +621,9 @@ class Timer(threading.Thread):
     def run(self):
         if IS_WIN:
             ctypes.windll.winmm.timeBeginPeriod(1)
-        held, t0, fired, shown, last_pad, home, end = False, 0.0, False, False, "init", False, False
+        held = fired = shown = auto_done = False
+        t0, last_pad, home, end = 0.0, "init", False, False
+        last_feeder_status = None
         try:
             while self.running:
                 if IS_WIN:
@@ -431,7 +635,21 @@ class Timer(threading.Thread):
                     if e and not end:
                         self.events.put(("enable", None))
                     end = e
-                pad, btn = read_buttons()
+
+                # Keep ViGEm mirror warm whenever Auto-Release or Xbox Macro is on.
+                if self.s.wants_auto():
+                    pad, btn = FEEDER.tick(self.s.button)
+                    st, detail, _, _ = FEEDER.snapshot()
+                    if (st, detail) != last_feeder_status:
+                        self.events.put(("feeder", (st, detail)))
+                        last_feeder_status = (st, detail)
+                    if pad is None:
+                        # Fall back to raw read if feeder has no physical pad yet.
+                        pad, btn = read_buttons(FEEDER.virtual_slots)
+                else:
+                    pad, btn = read_buttons()
+                    FEEDER.clear_suppress()
+
                 if pad != last_pad:
                     self.events.put(("pad", pad))
                     last_pad = pad
@@ -440,7 +658,8 @@ class Timer(threading.Thread):
                 # Timing starts when the button goes down, but nothing shows until it has been
                 # held past hold_ms, so quick taps (steals, passes) never trigger the meter.
                 if down and not held:
-                    held, t0, fired, shown = True, now, False, False
+                    held, t0, fired, shown, auto_done = True, now, False, False, False
+                    FEEDER.clear_suppress()
                 elif held and down:
                     if not shown and self.s.enabled and now - t0 >= self.s.hold_ms / 1000:
                         shown = True
@@ -449,15 +668,24 @@ class Timer(threading.Thread):
                         fired = True
                         if self.s.sound:
                             play_click()
-                        if self.s.auto_release:
+                        if self.s.wants_auto():
+                            FEEDER.force_release_shoot()
+                            FEEDER.tick(self.s.button)  # push suppressed report immediately
                             send_key_up(KEYBOARD_SHOOT_KEYS.get(self.s.keyboard_shoot, 0))
-                        self.events.put(("cue", now))
+                            auto_done = True
+                            self.events.put(("cue", now))
+                            self.events.put(("release", now - t0))
+                        else:
+                            self.events.put(("cue", now))
                 elif held and not down:
                     held = False
-                    if shown:
+                    FEEDER.clear_suppress()
+                    if shown and not auto_done:
                         self.events.put(("release", now - t0))
+                    auto_done = False
                 time.sleep(0.001)
         finally:
+            FEEDER.set_wanted(False)
             if IS_WIN:
                 ctypes.windll.winmm.timeEndPeriod(1)
 
@@ -888,8 +1116,9 @@ class Panel(QWidget):
         self.auto_btn = QPushButton("Auto-Release", objectName="pill", checkable=True)
         self.auto_btn.setChecked(s.auto_release)
         self.auto_btn.setToolTip(
-            "At the cue, send a keyboard KEYUP for KB SHOOT. Off by default. "
-            "Does not release a physical gamepad button. May violate game ToS — practice use."
+            "OFFLINE / PRACTICE ONLY. At the cue: clear shoot on the ViGEm virtual pad "
+            "(Xbox / Remote Play) and send KB SHOOT key-up as fallback. Needs ViGEmBus; "
+            "HidHide recommended so the game sees only the virtual pad."
         )
         self.auto_btn.toggled.connect(lambda on: self.set_attr("auto_release", on))
         tg.addWidget(self.auto_btn)
@@ -1095,6 +1324,8 @@ class Panel(QWidget):
         if key in ("release", "animation_speed"):
             self.s.sync_target()
             self.show_value()
+        if key in ("auto_release", "xbox_macro"):
+            self.s.sync_feeder()
         save_config(self.cfg)
 
     def set_animation_speed(self, pct):
@@ -1249,17 +1480,151 @@ class Panel(QWidget):
         self._drag = None
 
 
+# --------------------------------------------------------------------------- Xbox Macro (standalone simple path)
+class XboxMacroBar(QWidget):
+    """Compact strip: release time + Xbox Macro ON/OFF + feeder status. Not the full menu."""
+
+    def __init__(self, cfg, s, theme, panel=None):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.cfg, self.s, self.t, self.panel = cfg, s, theme, panel
+        self._drag = None
+
+        card = QFrame(self, objectName="card")
+        card.setGraphicsEffect(QGraphicsDropShadowEffect(card, blurRadius=28, offset=QPoint(0, 8),
+                                                         color=QColor(0, 0, 0, 150)))
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 10, 14, 18)
+        outer.addWidget(card)
+        outer.setSizeConstraint(QLayout.SetFixedSize)
+        card.setFixedWidth(360)
+        v = QVBoxLayout(card)
+        v.setContentsMargins(16, 14, 16, 14)
+        v.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        hdr.addWidget(QLabel("XBOX MACRO", objectName="title"))
+        hdr.addStretch()
+        more = QPushButton("Full settings", objectName="pill", clicked=self.open_full)
+        more.setToolTip("HOME also opens the full panel")
+        hdr.addWidget(more)
+        v.addLayout(hdr)
+
+        v.addWidget(QLabel("OFFLINE / PRACTICE ONLY", objectName="cap"))
+
+        row = QHBoxLayout()
+        row.addWidget(QPushButton("−", objectName="round", clicked=lambda: self.nudge(-0.005)))
+        self.big = QLabel(objectName="big")
+        row.addWidget(self.big, 0, Qt.AlignCenter)
+        row.addWidget(QLabel("s", objectName="unit"), 0, Qt.AlignBottom)
+        row.addWidget(QPushButton("+", objectName="round", clicked=lambda: self.nudge(0.005)))
+        v.addLayout(row)
+
+        self.macro_btn = QPushButton(objectName="pill", checkable=True)
+        self.macro_btn.setMinimumHeight(40)
+        self.macro_btn.toggled.connect(self.set_macro)
+        v.addWidget(self.macro_btn)
+
+        self.status = QLabel(objectName="status")
+        self.status.setWordWrap(True)
+        v.addWidget(self.status)
+        v.addWidget(QLabel("Hold shoot (X) → auto-releases at the timer via ViGEm. "
+                           "Hide the physical pad with HidHide for Remote Play / PC.",
+                           objectName="hint", alignment=Qt.AlignCenter))
+
+        self.apply_theme()
+        self.sync()
+
+    def apply_theme(self):
+        self.setStyleSheet(build_qss(self.t))
+
+    def sync(self):
+        self.big.setText(f"{self.s.target_s:.3f}")
+        on = self.s.xbox_macro
+        self.macro_btn.blockSignals(True)
+        self.macro_btn.setChecked(on)
+        self.macro_btn.setText("Xbox Macro  ON" if on else "Xbox Macro  OFF")
+        self.macro_btn.blockSignals(False)
+        self.refresh_status()
+
+    def refresh_status(self):
+        st, detail, active, hh = FEEDER.snapshot()
+        pad, _ = read_buttons(FEEDER.virtual_slots if active else frozenset())
+        bits = []
+        if pad is not None:
+            bits.append(f"{dot(self.t['accent'])} Controller #{pad}")
+        else:
+            bits.append(f"{dot(WARN)} No Xbox controller")
+        if self.s.xbox_macro or self.s.auto_release:
+            col = self.t["accent"] if st in ("ready", "mirroring") else WARN if st == "off" else BAD
+            bits.append(f"{dot(col)} Feeder: {detail or st}")
+            bits.append(f"{dot(self.t['accent'] if hh else WARN)} HidHide: "
+                        + ("found" if hh else "not found — install for reliable pad hide"))
+        if remote_play_running():
+            bits.append(f"{dot(self.t['accent'])} Xbox Remote / cloud client running")
+        self.status.setText("<br>".join(bits))
+
+    def set_macro(self, on):
+        self.s.xbox_macro = bool(on)
+        self.cfg["xbox_macro"] = self.s.xbox_macro
+        self.s.sync_feeder()
+        save_config(self.cfg)
+        self.sync()
+        if self.panel is not None:
+            # Keep full panel's sense of shared settings consistent if it grows a mirror control later.
+            pass
+
+    def nudge(self, d):
+        self.s.release = round(min(2.0, max(0.05, self.s.release + d)), 3)
+        self.s.archetype = "custom"
+        self.cfg["release"] = self.s.release
+        self.cfg["archetype"] = "custom"
+        self.s.sync_target()
+        save_config(self.cfg)
+        self.sync()
+        if self.panel is not None:
+            self.panel.show_value()
+            i = self.panel.arch.findData("custom")
+            if i >= 0:
+                self.panel.arch.setCurrentIndex(i)
+
+    def open_full(self):
+        if self.panel is not None and not self.panel.isVisible():
+            self.panel.toggle()
+
+    def mousePressEvent(self, e):
+        self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None:
+            self.move(e.globalPosition().toPoint() - self._drag)
+
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+
+
 # --------------------------------------------------------------------------- app
-def main():
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Shot Timer HUD for NBA 2K27")
+    p.add_argument("--xbox-macro", action="store_true",
+                   help="Start with the compact Xbox Macro strip (full settings via HOME)")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
     if not IS_WIN and not PREVIEW:
         sys.exit("Shot Timer runs on Windows.")
+    args = parse_args([] if PREVIEW else (argv if argv is not None else sys.argv[1:]))
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     cfg = load_config()
+    if args.xbox_macro:
+        cfg["xbox_macro"] = True
     s = Settings(cfg)
     theme = clean_theme(cfg.get("theme"))
     hud = Hud(s, theme)
     panel = Panel(cfg, s, hud, theme)
+    macro = XboxMacroBar(cfg, s, theme, panel)
     timer = Timer(s)
 
     def pump():
@@ -1272,6 +1637,9 @@ def main():
                     panel.set_enabled(not s.enabled)
                 elif kind == "pad":
                     panel.set_pad(val)
+                    macro.refresh_status()
+                elif kind == "feeder":
+                    macro.refresh_status()
                 elif kind == "press":
                     hud.on_press(val)
                 elif kind == "cue":
@@ -1282,19 +1650,37 @@ def main():
         except queue.Empty:
             pass
 
+    def refresh_macro():
+        macro.apply_theme()
+        macro.sync()
+
     QTimer(app, interval=4, timeout=pump).start()
     QTimer(app, interval=750, timeout=panel.track).start()
+    QTimer(app, interval=1000, timeout=refresh_macro).start()
     hud.show()
-    panel.show()
+    macro.show()
+    if args.xbox_macro:
+        panel.hide()
+    else:
+        panel.show()
     panel.track()
+    # Park the macro strip near the panel / top-left of the game once we know the rect.
+    def place_macro():
+        if panel.game:
+            x, y, _, _ = panel.game["rect"]
+            macro.move(x + 24, y + 120)
+        elif panel.isVisible():
+            macro.move(panel.x(), panel.y() + panel.height() + 8)
+    QTimer.singleShot(200, place_macro)
     if PREVIEW:
-        return preview(app, panel, hud)
+        return preview(app, panel, hud, macro)
     timer.start()
-    app.aboutToQuit.connect(lambda: (setattr(timer, "running", False), save_config(cfg)))
+    app.aboutToQuit.connect(lambda: (setattr(timer, "running", False),
+                                     FEEDER.set_wanted(False), save_config(cfg)))
     sys.exit(app.exec())
 
 
-def preview(app, panel, hud):
+def preview(app, panel, hud, macro=None):
     """Save screenshots of the panel and the meter (design review only)."""
     out = PREVIEW
     panel.show_result(0.428)
@@ -1307,6 +1693,10 @@ def preview(app, panel, hud):
     app.processEvents()
     panel.grab().save(os.path.join(out, "panel_theme.png"))
     hud.grab().save(os.path.join(out, "meter_result.png"))
+    if macro is not None:
+        macro.sync()
+        app.processEvents()
+        macro.grab().save(os.path.join(out, "xbox_macro.png"))
 
 
 if __name__ == "__main__":
