@@ -12,8 +12,10 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 
 ## In game
 - Run NBA 2K27 in **Borderless** or **Windowed** mode. A separate overlay can't draw over exclusive fullscreen.
-- The app finds the game by its process, **NBA2K27.exe**, and lays a transparent, click-through layer exactly over it. The layer follows the window if it moves or resizes.
-- If it says "not found", pick the game from the **Game window** list (↻ refreshes it). Your choice is remembered.
+- The app finds the game and lays a transparent, click-through layer exactly over it. The layer follows the window if it moves or resizes.
+- Auto-detect matches any process or window title containing "NBA2K", "NBA 2K" or "2K27", including a minimized game.
+- If it still says "not found", pick the game from the **Game window** list (↻ refreshes it). The list shows every open window. Your choice is remembered.
+- If the game runs as administrator, Shot Timer shows **Restart as admin**. Without it, Windows can block the HOME key while the game has focus.
 - **HOME** shows and hides the panel. Hiding hands focus back to the game. Drag the panel to move it.
 
 ## Settings

@@ -15,6 +15,7 @@ HOME shows / hides the settings panel.
 """
 
 import ctypes
+from ctypes import wintypes
 import json
 import math
 import os
@@ -40,7 +41,7 @@ from PySide6.QtWidgets import (  # noqa: E402
 
 if IS_WIN:
     import winsound
-    from ctypes import wintypes
+
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
 
@@ -130,27 +131,85 @@ def read_buttons():
 
 
 # --------------------------------------------------------------------------- windows (titles, process names, rects only)
-AUTO_EXES = ("nba2k27.exe",)
-AUTO_HINTS = ("nba2k", "nba 2k")
+GAME_HINTS = ("nba2k", "nba 2k", "2k27")
 
 
-def _exe_of(hwnd):
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    h = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION: name only
-    if not h:
-        return ""
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", ctypes.c_ulong), ("cntUsage", ctypes.c_ulong), ("th32ProcessID", ctypes.c_ulong),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", ctypes.c_ulong),
+                ("cntThreads", ctypes.c_ulong), ("th32ParentProcessID", ctypes.c_ulong),
+                ("pcPriClassBase", ctypes.c_long), ("dwFlags", ctypes.c_ulong),
+                ("szExeFile", ctypes.c_wchar * 260)]
+
+
+def process_names():
+    """pid -> exe name for every running process. Uses a process snapshot, so it works even
+    when the game runs as administrator (no handle to the game is opened)."""
+    names = {}
+    if not IS_WIN:
+        return names
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    snap = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return names
     try:
-        buf = ctypes.create_unicode_buffer(520)
-        size = wintypes.DWORD(520)
-        if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-            return os.path.basename(buf.value)
-        return ""
+        e = PROCESSENTRY32W()
+        e.dwSize = ctypes.sizeof(e)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            names[e.th32ProcessID] = e.szExeFile
+            ok = kernel32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        kernel32.CloseHandle(snap)
+    return names
+
+
+def is_admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def is_elevated(pid):
+    """True if the process runs as administrator, None if Windows won't tell us."""
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    h = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        tok = wintypes.HANDLE()
+        if not ctypes.windll.advapi32.OpenProcessToken(wintypes.HANDLE(h), 0x0008, ctypes.byref(tok)):  # TOKEN_QUERY
+            return None
+        try:
+            elev = wintypes.DWORD()
+            ret = wintypes.DWORD()
+            if ctypes.windll.advapi32.GetTokenInformation(tok, 20, ctypes.byref(elev), 4, ctypes.byref(ret)):
+                return bool(elev.value)
+            return None
+        finally:
+            kernel32.CloseHandle(tok)
     finally:
         kernel32.CloseHandle(h)
 
 
-def _client_rect(hwnd):
+class WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_uint), ("flags", ctypes.c_uint), ("showCmd", ctypes.c_uint),
+                ("ptMinPosition", wintypes.POINT), ("ptMaxPosition", wintypes.POINT),
+                ("rcNormalPosition", wintypes.RECT)]
+
+
+def _rect(hwnd):
+    """Client area on screen. For a minimized window, its restored position."""
+    if user32.IsIconic(hwnd):
+        wp = WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(wp)
+        user32.GetWindowPlacement(hwnd, ctypes.byref(wp))
+        r = wp.rcNormalPosition
+        return r.left, r.top, r.right - r.left, r.bottom - r.top
     r = wintypes.RECT()
     user32.GetClientRect(hwnd, ctypes.byref(r))
     pt = wintypes.POINT(0, 0)
@@ -159,48 +218,65 @@ def _client_rect(hwnd):
 
 
 def list_windows():
-    """Visible top-level windows as dicts: hwnd, title, exe, rect."""
+    """Every visible top-level window with a title (minimized ones too)."""
     if not IS_WIN:
         return []
+    names = process_names()
     out = []
     own_pid = os.getpid()
     Proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def cb(hwnd, _):
-        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, 4):  # skip owned popups
             return True
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if pid.value == own_pid:
             return True
         n = user32.GetWindowTextLengthW(hwnd)
-        title = ""
-        if n:
-            b = ctypes.create_unicode_buffer(n + 1)
-            user32.GetWindowTextW(hwnd, b, n + 1)
-            title = b.value
-        rect = _client_rect(hwnd)
-        if rect[2] >= 320 and rect[3] >= 240:
-            out.append({"hwnd": hwnd, "title": title, "exe": _exe_of(hwnd), "rect": rect})
+        if not n:
+            return True
+        b = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, b, n + 1)
+        rect = _rect(hwnd)
+        out.append({"hwnd": hwnd, "pid": pid.value, "title": b.value, "exe": names.get(pid.value, ""),
+                    "rect": rect, "minimized": bool(user32.IsIconic(hwnd))})
         return True
 
     user32.EnumWindows(Proc(cb), 0)
     return out
 
 
-def find_game(window_exe):
-    """Pick the game window: the chosen exe, else NBA2K27.exe, else a 2K-looking name or title."""
+def window_key(w):
+    return w["exe"] or ("title:" + w["title"])
+
+
+def looks_like_game(text):
+    t = text.lower()
+    return any(h in t for h in GAME_HINTS)
+
+
+def find_game(choice):
+    """Return (window or None, note). choice is "" for auto, an exe name, or "title:<title>"."""
     wins = list_windows()
 
-    def biggest(ws):
-        return max(ws, key=lambda w: w["rect"][2] * w["rect"][3]) if ws else None
+    def best(ws):
+        ws = [w for w in ws if w["rect"][2] >= 200 and w["rect"][3] >= 150] or ws
+        return max(ws, key=lambda w: (not w["minimized"], w["rect"][2] * w["rect"][3])) if ws else None
 
-    if window_exe:
-        return biggest([w for w in wins if w["exe"].lower() == window_exe.lower()])
-    hit = biggest([w for w in wins if w["exe"].lower() in AUTO_EXES])
+    if choice:
+        if choice.startswith("title:"):
+            hit = best([w for w in wins if w["title"] == choice[6:]])
+        else:
+            hit = best([w for w in wins if w["exe"].lower() == choice.lower()])
+        return hit, ""
+    hit = best([w for w in wins if looks_like_game(w["exe"]) or looks_like_game(w["title"])])
     if hit:
-        return hit
-    return biggest([w for w in wins if any(h in (w["exe"] + " " + w["title"]).lower() for h in AUTO_HINTS)])
+        return hit, ""
+    running = [n for n in process_names().values() if looks_like_game(n)]
+    if running:
+        return None, f"{running[0]} is running but its window isn't visible to Shot Timer"
+    return None, ""
 
 
 # --------------------------------------------------------------------------- sound
@@ -392,6 +468,18 @@ class Hud(QWidget):
 
 
 # --------------------------------------------------------------------------- panel
+def restart_as_admin():
+    """Relaunch Shot Timer elevated (Windows shows its normal UAC prompt), then quit this copy."""
+    if not IS_WIN:
+        return
+    if getattr(sys, "frozen", False):
+        exe, args = sys.executable, ""
+    else:
+        exe, args = sys.executable, f'"{os.path.abspath(__file__)}"'
+    if ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, args, APP_DIR, 1) > 32:
+        QApplication.quit()
+
+
 QSS = f"""
 * {{ font-family: "{FONT}", "Segoe UI", sans-serif; color: {TEXT}; }}
 #card {{ background: rgba(14,16,22,232); border: 1px solid rgba(255,255,255,22); border-radius: 18px; }}
@@ -409,11 +497,11 @@ QPushButton#round {{ border-radius: 20px; min-width: 40px; max-width: 40px; min-
                     padding: 0; font-size: 20px; font-weight: 600; }}
 QPushButton#seg {{ border-radius: 8px; padding: 6px 0; min-width: 38px; font-weight: 600; }}
 QPushButton#seg:checked, QPushButton#pill:checked {{ background: {ACCENT}; color: #06140C; border-color: {ACCENT}; }}
-QPushButton#pill {{ border-radius: 10px; padding: 6px 14px; }}
+QPushButton#pill {{ border-radius: 10px; padding: 6px 10px; min-width: 52px; }}
 QPushButton#close {{ background: transparent; border: none; color: {MUTED}; font-size: 16px; padding: 2px 6px; }}
 QPushButton#close:hover {{ color: {TEXT}; }}
 QComboBox, QSpinBox {{ background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,20);
-              border-radius: 10px; padding: 6px 10px; font-size: 13px; }}
+              border-radius: 10px; padding: 4px 10px; min-height: 26px; font-size: 13px; }}
 QComboBox::drop-down {{ border: none; width: 22px; }}
 QComboBox QAbstractItemView {{ background: #161922; border: 1px solid #2A2F3A; selection-background-color: #1d3a2a; }}
 QSpinBox::up-button, QSpinBox::down-button {{ width: 0; }}
@@ -530,6 +618,9 @@ class Panel(QWidget):
         self.game_lbl = QLabel(objectName="status")
         self.game_lbl.setWordWrap(True)
         v.addWidget(self.game_lbl)
+        self.admin_btn = QPushButton("Restart as admin", objectName="pill", clicked=restart_as_admin)
+        self.admin_btn.hide()
+        v.addWidget(self.admin_btn)
         v.addWidget(QLabel("HOME  show / hide   ·   drag to move", objectName="hint", alignment=Qt.AlignCenter))
 
         self.setFixedWidth(420)
@@ -615,16 +706,20 @@ class Panel(QWidget):
     def refresh_windows(self):
         cur = self.cfg.get("window_exe", "")
         self.win.clear()
-        self.win.addItem("Auto-detect  (NBA2K27.exe)", "")
+        self.win.addItem("Auto-detect  (NBA 2K27)", "")
         seen = set()
-        for w in sorted(list_windows(), key=lambda w: w["exe"].lower()):
-            if w["exe"] and w["exe"].lower() not in seen:
-                seen.add(w["exe"].lower())
-                label = f'{w["exe"]}  ·  {w["title"][:28]}' if w["title"] else w["exe"]
-                self.win.addItem(label, w["exe"])
+        wins = sorted(list_windows(), key=lambda w: (not looks_like_game(w["exe"] + w["title"]), w["exe"].lower()))
+        for w in wins:
+            key = window_key(w)
+            if key.lower() in seen:
+                continue
+            seen.add(key.lower())
+            name = w["exe"] or "(protected)"
+            label = f'{name}  ·  {w["title"][:34]}' + ("  (minimized)" if w["minimized"] else "")
+            self.win.addItem(label, key)
         i = self.win.findData(cur)
         if i < 0 and cur:
-            self.win.addItem(f"{cur}  (not running)", cur)
+            self.win.addItem(f"{cur.replace('title:', '')}  (not running)", cur)
             i = self.win.count() - 1
         self.win.setCurrentIndex(max(i, 0))
 
@@ -635,17 +730,29 @@ class Panel(QWidget):
         self.track()
 
     def track(self):
-        g = find_game(self.cfg.get("window_exe", "")) if IS_WIN else None
+        g, note = find_game(self.cfg.get("window_exe", "")) if IS_WIN else (None, "")
         self.game = g
+        need_admin = False
         if g:
             self.hud.place(g["rect"])
             name = g["exe"] or g["title"]
-            self.game_lbl.setText(f'{dot(ACCENT)} Attached to {name}  ·  {g["rect"][2]}×{g["rect"][3]}')
+            msg = f'{dot(ACCENT)} Attached to {name}  ·  {g["rect"][2]}×{g["rect"][3]}'
+            if g["minimized"]:
+                msg = f"{dot(WARN)} {name} is minimized. Switch back to the game."
+            if IS_WIN and not is_admin() and is_elevated(g["pid"]) is not False:
+                need_admin = True
+                msg += "<br>The game runs as administrator, so HOME may not work in game. Restart Shot Timer as admin."
+            self.game_lbl.setText(msg)
         else:
             scr = QGuiApplication.primaryScreen().geometry()
             self.hud.place((scr.x(), scr.y(), scr.width(), scr.height()))
-            want = self.cfg.get("window_exe") or "NBA2K27.exe"
-            self.game_lbl.setText(f"{dot(WARN)} {want} not found. Start the game, or pick its window above.")
+            if note:
+                need_admin = IS_WIN and not is_admin()
+                self.game_lbl.setText(f"{dot(WARN)} {note}. Try Restart as admin, or pick the game above.")
+            else:
+                want = (self.cfg.get("window_exe") or "NBA 2K27").replace("title:", "")
+                self.game_lbl.setText(f"{dot(WARN)} {want} not found. Start the game, or pick its window above.")
+        self.admin_btn.setVisible(need_admin)
         if not self.dragged and self.isVisible() and self._drag is None:
             self.move_to_game()
 
