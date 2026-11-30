@@ -138,7 +138,8 @@ DEFAULT_CONFIG = {
     # OCR Learn: after Auto-Release, read on-screen Early/Excellent/Late flash (feedback only — never the cue).
     "ocr_learn": False,        # OFF until proven; capture + Learn nudge from timing-flash OCR
     # Client-area fractions [x0, y0, x1, y1] for the timing-text ROI (center / upper-mid by default).
-    "ocr_roi": [0.18, 0.20, 0.82, 0.55],
+    # Center upper band — timing-flash text only (old wide ROI pulled in jersey red).
+    "ocr_roi": [0.30, 0.18, 0.70, 0.40],
     "macro_width": 520,        # Macro card width when Full settings is open (drag edge to change)
     # Extra hold for run / step-jump / contested: open-loop standing timing is too short for those anims.
     "motion_extra_ms": 140,    # added to cue when left stick engaged during the hold
@@ -206,6 +207,13 @@ def _clean_macro_width(raw):
         return 520
 
 
+# Legacy wide ROI included jersey/UI red and starved WinRT of flash text.
+_LEGACY_OCR_ROIS = {
+    (0.18, 0.2, 0.82, 0.55),
+    (0.18, 0.20, 0.82, 0.55),
+}
+
+
 def _clean_ocr_roi(raw):
     """Normalize OCR ROI to four clamped fractions of the game client area."""
     default = list(DEFAULT_CONFIG["ocr_roi"])
@@ -218,7 +226,11 @@ def _clean_ocr_roi(raw):
     x0, y0, x1, y1 = [min(0.98, max(0.0, v)) for v in vals]
     if x1 - x0 < 0.10 or y1 - y0 < 0.08:
         return default
-    return [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)]
+    cleaned = [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)]
+    # Auto-migrate the jersey-wide default to the flash-text band.
+    if tuple(cleaned) in _LEGACY_OCR_ROIS:
+        return default
+    return cleaned
 
 
 def save_config(cfg):
@@ -1027,11 +1039,12 @@ GRADE_NUDGE_S = {
     "slightly_late": -0.005,
     "late": -0.005,
 }
-# Learn floors: text mid-conf OK; strong/mid flash color also OK (2K uses yellow/red/gray/green).
-OCR_TEXT_LEARN_MIN = 0.50
-OCR_COLOR_LEARN_MIN = 0.36   # color-only Early / Excellent only (Late needs text)
-OCR_AGREE_LEARN_MIN = 0.40   # color+text same family → learn even if either is mid
-# Color-only Late is unsafe: jersey/UI red in the ROI falsely votes Late and decreases the dial.
+# Learn floors: text Early/Late at moderate conf; color Late never alone.
+OCR_TEXT_LEARN_MIN = 0.38   # WinRT often mid-conf — still learn Early/Late from text
+OCR_COLOR_LEARN_MIN = 0.55  # flash-core Early/Excellent (strong)
+OCR_COLOR_LATE_MIN = 0.70   # flash-core Late only (never jersey-wide color)
+OCR_AGREE_LEARN_MIN = 0.40  # color+text same family → learn even if either is mid
+# Jersey-wide color Late is unsafe; flash-core high-conf Late is OK.
 
 
 def _grade_family(grade):
@@ -1051,20 +1064,26 @@ def fuse_timing_grade(text_hit, color_hit):
     """Merge OCR text + flash-color votes. Returns (grade, conf, text, source).
 
     text_hit / color_hit: (grade, conf, detail) or (None, 0, "").
-    OCR text always wins on disagreement (color Late must not override Early text).
+    Moderate OCR text Early/Late wins over color Late (false red must not own the grade).
     """
     tg, tc, tt = text_hit if text_hit else (None, 0.0, "")
     cg, cc, ct = color_hit if color_hit else (None, 0.0, "")
     if tg and cg and _grade_family(tg) == _grade_family(cg):
         conf = min(0.95, max(tc, cc) + 0.10)
         return tg, conf, f"{tt}+{ct}", "agree"
-    # Text wins conflicts — gold Early was often misread as color Late.
+    # Text Early/Late at moderate conf beats any conflicting color (esp. false Late).
+    if tg and _grade_family(tg) in ("early", "late") and tc >= OCR_TEXT_LEARN_MIN:
+        return tg, tc, tt, "text"
     if tg and tc >= OCR_TEXT_LEARN_MIN:
         return tg, tc, tt, "text"
-    if tg and cg and _grade_family(tg) != _grade_family(cg) and tc >= 0.55:
+    if tg and cg and _grade_family(tg) != _grade_family(cg) and tc >= 0.35:
         return tg, tc, tt, "text"
-    if cg and cc >= OCR_COLOR_LEARN_MIN:
-        return cg, cc, ct, "color"
+    # Flash-core color: Early/Excellent ≥55%; Late ≥70% and must be (flash:…) not jersey.
+    flash_ct = (ct or "").startswith("(flash:")
+    if cg and _grade_family(cg) in ("early", "excellent") and cc >= OCR_COLOR_LEARN_MIN:
+        return cg, cc, ct, "flash" if flash_ct else "color"
+    if cg and _grade_family(cg) == "late" and flash_ct and cc >= OCR_COLOR_LATE_MIN:
+        return cg, cc, ct, "flash"
     if tg:
         return tg, tc, tt, "text-weak"
     if cg:
@@ -1085,6 +1104,29 @@ def crop_bgr_roi(width, height, data, roi):
         off = y * row + xa * 3
         out.extend(data[off:off + (xb - xa) * 3])
     return xb - xa, yb - ya, bytes(out)
+
+
+def crop_flash_core(width, height, bgr):
+    """Keep the upper-center of an OCR crop — timing glyphs, not jersey/UI below.
+
+    Returns (cw, ch, bytes). Falls back to the input crop if too small.
+    """
+    if width < 24 or height < 16 or not bgr:
+        return width, height, bgr
+    # Inner band: drop lower ~35% (jersey) and side gutters.
+    x0, x1 = int(width * 0.12), int(width * 0.88)
+    y0, y1 = int(height * 0.02), int(height * 0.65)
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(width, max(x0 + 12, x1)), min(height, max(y0 + 10, y1))
+    row = width * 3
+    out = bytearray()
+    for y in range(y0, y1):
+        off = y * row + x0 * 3
+        out.extend(bgr[off:off + (x1 - x0) * 3])
+    cw, ch = x1 - x0, y1 - y0
+    if cw < 16 or ch < 10 or len(out) < cw * ch * 3:
+        return width, height, bgr
+    return cw, ch, bytes(out)
 
 
 def bgr_to_bmp24(width, height, bgr):
@@ -1182,21 +1224,21 @@ def parse_timing_grade(text):
         return "early", 0.82
     if re.search(r"\blate\b", t):
         return "late", 0.82
-    # Loose contains as last resort (lower confidence).
+    # Loose contains as last resort (moderate confidence — still learnable ≥38%).
     if "excell" in compact:
         return "excellent", 0.75
-    if "early" in t:
-        return "early", 0.62
-    if "late" in t:
-        return "late", 0.62
+    if "early" in t or re.search(r"\bear+l", t) or "earl" in compact:
+        return "early", 0.45 if "early" not in t else 0.62
+    if "late" in t or re.search(r"\blat+e?\b", t) or compact.endswith("late") or "iate" in compact:
+        return "late", 0.45 if "late" not in t else 0.62
     return None, 0.0
 
 
 def color_grade_flash(width, height, bgr):
     """Map 2K timing-flash colors → grade. Returns (grade, conf, color_name) or (None,0,'').
 
-    Yellow/gold/amber → Early (+hold). Pure red → Late. Green/gray → Excellent.
-    Gold Early must NOT be classified as orange Late (that was decreasing the dial).
+    Expects a flash-core crop (upper-center), not a jersey-wide frame.
+    Yellow/gold/amber → Early. Bright pure red → Late. Green/gray → Excellent.
     """
     if width < 8 or height < 8 or not bgr:
         return None, 0.0, ""
@@ -1211,29 +1253,30 @@ def color_grade_flash(width, height, bgr):
                 continue
             b, g, r = bgr[i] & 0xFF, bgr[i + 1] & 0xFF, bgr[i + 2] & 0xFF
             bright = max(r, g, b)
-            if bright < 130:
+            # Flash glyphs are bright; dim jersey cloth stays out.
+            if bright < 150:
                 continue
             total += 1
             chroma = max(abs(r - g), abs(g - b), abs(r - b))
             # Gray / silver / white flash → Excellent family.
-            if chroma <= 28 and bright >= 150:
+            if chroma <= 28 and bright >= 165:
                 excellent += 1
             # Green → Excellent.
-            elif g >= 145 and g >= r + 15 and g >= b + 15:
+            elif g >= 155 and g >= r + 15 and g >= b + 15:
                 excellent += 1
-            # Yellow / gold / amber → Early (includes mid-gold that used to hit "orange→late").
-            elif r >= 150 and g >= 95 and b <= 140 and g >= b + 10 and r >= b + 25:
+            # Yellow / gold / amber → Early.
+            elif r >= 155 and g >= 100 and b <= 130 and g >= b + 12 and r >= b + 30:
                 early += 1
-            # Pure red → Late (strict low green — not gold).
-            elif r >= 170 and g <= 90 and b <= 100 and r >= g + 55:
+            # Bright pure red flash → Late (not mid jersey red).
+            elif r >= 185 and g <= 85 and b <= 95 and r >= g + 70 and bright >= 185:
                 late += 1
-            # Deep orange-red → Slightly late (between gold and pure red).
-            elif r >= 175 and 90 < g <= 115 and b <= 85 and r >= g + 55:
+            # Deep orange-red → Slightly late.
+            elif r >= 180 and 85 < g <= 120 and b <= 80 and r >= g + 55 and bright >= 175:
                 slightly_late += 1
             else:
                 total -= 1  # not a timing-flash pixel
                 continue
-    if total < 10:
+    if total < 8:
         return None, 0.0, ""
     scores = {
         "early": early,
@@ -1242,18 +1285,18 @@ def color_grade_flash(width, height, bgr):
         "excellent": excellent,
     }
     # If yellow/gold is competitive, never call it Late (Early flash misread).
-    if early > 0 and (late + slightly_late) > 0 and early >= 0.35 * (early + late + slightly_late):
+    if early > 0 and (late + slightly_late) > 0 and early >= 0.30 * (early + late + slightly_late):
         scores["late"] = 0
         scores["slightly_late"] = 0
     grade = max(scores, key=scores.get)
     votes = scores[grade]
-    if votes < max(6, total * 0.22):
+    if votes < max(5, total * 0.22):
         return None, 0.0, ""
     share = votes / max(total, 1)
-    # Late color alone needs clearer dominance than Early yellow.
-    if grade in ("late", "slightly_late") and share < 0.45:
+    # Late flash needs clear dominance inside the flash core.
+    if grade in ("late", "slightly_late") and share < 0.50:
         return None, 0.0, ""
-    conf = min(0.88, 0.28 + share * 0.70)
+    conf = min(0.90, 0.30 + share * 0.72)
     color_name = {
         "early": "yellow",
         "late": "red",
@@ -1371,18 +1414,24 @@ class TimingFlashOCR:
                     self.detail = "ocr: ROI too small"
                     time.sleep(0.07)
                     continue
-                # Always sample flash color (yellow/red/gray/green).
-                c_grade, c_conf, c_name = color_grade_flash(cw, ch, crop)
+                # Flash core: upper-center of ROI — glyphs, not jersey red below.
+                fw, fh, flash = crop_flash_core(cw, ch, crop)
+                c_grade, c_conf, c_name = color_grade_flash(fw, fh, flash)
                 if c_grade and c_conf > best_color[1]:
-                    best_color = (c_grade, c_conf, f"(color:{c_name})")
+                    best_color = (c_grade, c_conf, f"(flash:{c_name})")
                     debug_log(
-                        f"ocr color {GRADE_LABELS.get(c_grade, c_grade)} "
-                        f"{c_conf:.0%} hue={c_name}"
+                        f"ocr flash {GRADE_LABELS.get(c_grade, c_grade)} "
+                        f"{c_conf:.0%} hue={c_name} core={fw}x{fh}"
                     )
                 text, grade, conf = "", None, 0.0
                 if self.backend == "winrt":
                     try:
-                        text, grade, conf = ocr_timing_text(cw, ch, crop)
+                        # Prefer flash-core text; fall back to full ROI crop.
+                        text, grade, conf = ocr_timing_text(fw, fh, flash)
+                        if not grade:
+                            t2, g2, c2 = ocr_timing_text(cw, ch, crop)
+                            if g2 and c2 > conf:
+                                text, grade, conf = t2, g2, c2
                     except Exception as exc:
                         text, grade, conf = "", None, 0.0
                         self.detail = f"ocr error: {type(exc).__name__}"
@@ -1402,7 +1451,7 @@ class TimingFlashOCR:
                     if best_color[0]:
                         self.detail = (
                             f"ocr {GRADE_LABELS.get(best_color[0], best_color[0])} "
-                            f"{best_color[1]:.0%} {best_color[2]} (color)"
+                            f"{best_color[1]:.0%} {best_color[2]} (flash)"
                         )
                     else:
                         self.detail = f"ocr scanning… text={text!r}"
@@ -1506,20 +1555,31 @@ class AdaptiveLearner:
         if not grade or grade not in GRADE_NUDGE_S:
             self.note = "ocr learn: no grade"
             return False
-        is_color = raw.startswith("(color:")
-        is_agree = "+(color:" in raw or (not is_color and "(color:" in raw)
+        is_flash = raw.startswith("(flash:")
+        is_color = raw.startswith("(color:")  # legacy jersey-wide samples — never Late
+        is_agree = (
+            "+(flash:" in raw or "+(color:" in raw
+            or (not is_flash and not is_color and ("(flash:" in raw or "(color:" in raw))
+        )
         if is_agree:
             need = OCR_AGREE_LEARN_MIN
             kind = "agree"
-        elif is_color:
-            need = OCR_COLOR_LEARN_MIN
-            kind = "color"
-            # Color-only Late/Slightly late → do NOT nudge (false red was decreasing the dial).
+        elif is_flash or is_color:
+            kind = "flash" if is_flash else "color"
             if grade in ("late", "slightly_late"):
-                self.note = (
-                    f"ocr learn: color-only {GRADE_LABELS.get(grade, grade)} ignored "
-                    f"({confidence:.0%}) — need OCR text Late"
-                )
+                # Jersey-wide (color:) Late blocked; flash-core Late only at high conf.
+                if is_color or not is_flash:
+                    self.note = (
+                        f"ocr learn: color-only {GRADE_LABELS.get(grade, grade)} ignored "
+                        f"({confidence:.0%}) — need OCR text Late or flash-core ≥{OCR_COLOR_LATE_MIN:.0%}"
+                    )
+                    debug_log(self.note)
+                    return False
+                need = OCR_COLOR_LATE_MIN
+            elif grade in ("early", "slightly_early", "excellent"):
+                need = OCR_COLOR_LEARN_MIN
+            else:
+                self.note = f"ocr learn: {kind}-only {GRADE_LABELS.get(grade, grade)} skipped"
                 debug_log(self.note)
                 return False
         else:
@@ -1529,6 +1589,9 @@ class AdaptiveLearner:
                 self.note = "ocr learn: empty text — no change"
                 debug_log(self.note)
                 return False
+            # Mid-conf Early/Late text is the primary Learn path.
+            if grade in ("early", "slightly_early", "late", "slightly_late"):
+                need = OCR_TEXT_LEARN_MIN
         if confidence < need:
             self.note = (
                 f"ocr learn: low conf {confidence:.0%} "
@@ -2187,8 +2250,9 @@ class Hud(QWidget):
             rx = bar.left() + frac * W
             p.setPen(QPen(col, 3))
             p.drawLine(int(rx), int(bar.top() - 7), int(rx), int(bar.bottom() + 7))
-            word = "PERFECT" if abs(diff) <= 5 else ("LATE" if diff > 0 else "EARLY")
-            txt = f"{released:.3f}s   {word}" + ("" if word == "PERFECT" else f" {abs(diff):.0f} ms")
+            # ON TIME = hit Macro dial target — not 2K Excellent (that comes from OCR flash only).
+            word = "ON TIME" if abs(diff) <= 5 else ("LATE" if diff > 0 else "EARLY")
+            txt = f"{released:.3f}s   {word}" + ("" if word == "ON TIME" else f" {abs(diff):.0f} ms")
             f = QFont(t["font"])
             f.setPixelSize(t["font_size"] + 2)
             f.setWeight(QFont.DemiBold)
@@ -2863,7 +2927,8 @@ class Panel(QWidget):
         target = self.s.target_s
         diff = (dur - target) * 1000
         col = self.t["accent"] if abs(diff) <= 15 else WARN if abs(diff) <= 40 else BAD
-        word = "late" if diff > 0 else "early" if diff < 0 else "perfect"
+        # vs dial target only — "Excellent" is reserved for OCR game-flash grades.
+        word = "late" if diff > 0 else "early" if diff < 0 else "on time"
         src = f" · {source}" if source and source != "hud" else ""
         grade_bit = ""
         if TIMING_OCR.last_label:
@@ -2897,7 +2962,7 @@ class Panel(QWidget):
             if dur is not None:
                 target = self.s.target_s
                 diff = (dur - target) * 1000
-                word = "late" if diff > 0 else "early" if diff < 0 else "perfect"
+                word = "late" if diff > 0 else "early" if diff < 0 else "on time"
                 src = getattr(self, "_last_source", "hud")
                 src_bit = f" · {src}" if src and src != "hud" else ""
                 self.last.setText(
