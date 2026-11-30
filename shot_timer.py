@@ -1043,11 +1043,11 @@ GRADE_NUDGE_S = {
 }
 # Learn floors: text Early/Late at moderate conf; color Late never alone.
 OCR_TEXT_LEARN_MIN = 0.38   # WinRT often mid-conf — still learn Early/Late from text
-OCR_COLOR_LEARN_MIN = 0.40  # flash-core Early (yellow) — must stay reliable
-OCR_COLOR_EXCELLENT_MIN = 0.60  # flash Excellent needs stronger share (gray UI false+)
-OCR_COLOR_LATE_MIN = 0.70   # flash-core Late only (never jersey-wide color)
+OCR_COLOR_LEARN_MIN = 0.40  # flash Early/Late (red/yellow/gray) — same floor both ways
+OCR_COLOR_EXCELLENT_MIN = 0.60  # unused for color; Excellent needs OCR text
+OCR_COLOR_LATE_MIN = 0.40   # mirror Early: flash Late (any hue) hard −5 at ≥40%
 OCR_AGREE_LEARN_MIN = 0.40  # color+text same family → learn even if either is mid
-# Jersey-wide color Late is unsafe; flash-core high-conf Late is OK.
+# Jersey-wide (color:) Late still blocked; flash: red/yellow/gray OK.
 
 
 def _grade_family(grade):
@@ -1081,15 +1081,17 @@ def fuse_timing_grade(text_hit, color_hit):
         return tg, tc, tt, "text"
     if tg and cg and _grade_family(tg) != _grade_family(cg) and tc >= 0.35:
         return tg, tc, tt, "text"
-    # Flash-core color: Early (yellow) / Late (red) only — never Excellent-by-color.
+    # Flash-core: Early/Late from red|yellow|gray flash — never Excellent-by-color.
     flash_ct = (ct or "").startswith("(flash:")
     if cg and _grade_family(cg) == "early" and cc >= OCR_COLOR_LEARN_MIN:
         return cg, cc, ct, "flash" if flash_ct else "color"
     if cg and _grade_family(cg) == "late" and flash_ct and cc >= OCR_COLOR_LATE_MIN:
         return cg, cc, ct, "flash"
+    # Text Early/Late at weak conf still wins if any flash hue is present.
+    if tg and _grade_family(tg) in ("early", "late") and flash_ct and tc >= 0.30:
+        return tg, max(tc, cc or 0.0), f"{tt}+{ct}" if ct else tt, "text"
     if tg:
         return tg, tc, tt, "text-weak"
-    # Drop color Excellent / weak color — Learn needs Early/Late flash or text.
     if cg and _grade_family(cg) == "excellent":
         return None, 0.0, "", "none"
     if cg and _grade_family(cg) in ("early", "late"):
@@ -1243,13 +1245,16 @@ def parse_timing_grade(text):
 def color_grade_flash(width, height, bgr):
     """Map 2K timing-flash colors → grade. Returns (grade, conf, color_name) or (None,0,'').
 
-    Expects a flash-core crop (upper-center), not a jersey-wide frame.
-    Yellow/gold/amber → Early. Bright pure red → Late. Green/gray → Excellent.
+    Red / yellow / gray flash glyphs all count. Default color→grade:
+      yellow/gold/amber → Early (+5)
+      pure red → Late (−5)
+      bright gray/silver flash → Early (+5) color-only; text Late overrides to −5
+    Never Excellent-by-color (that flooded Learn with 0 nudges).
     """
     if width < 8 or height < 8 or not bgr:
         return None, 0.0, ""
-    step = max(1, min(width, height) // 40)
-    early = late = slightly_late = total = 0
+    step = max(1, min(width, height) // 48)
+    yellow = red = gray = total = 0
     row = width * 3
     for y in range(0, height, step):
         off = y * row
@@ -1259,48 +1264,51 @@ def color_grade_flash(width, height, bgr):
                 continue
             b, g, r = bgr[i] & 0xFF, bgr[i + 1] & 0xFF, bgr[i + 2] & 0xFF
             bright = max(r, g, b)
-            # Flash glyphs are bright; dim jersey / court stays out.
-            if bright < 155:
+            if bright < 140:
                 continue
             total += 1
             chroma = max(abs(r - g), abs(g - b), abs(r - b))
-            # Yellow / gold / amber → Early (+5 Learn). Never green/gray→Excellent here.
-            if r >= 145 and g >= 95 and b <= 145 and g >= b + 8 and r >= b + 20 and r + g >= 260:
-                early += 1
-            # Bright pure red flash → Late.
-            elif r >= 185 and g <= 85 and b <= 95 and r >= g + 70 and bright >= 185:
-                late += 1
-            # Deep orange-red → Slightly late.
-            elif r >= 180 and 85 < g <= 120 and b <= 80 and r >= g + 55 and bright >= 175:
-                slightly_late += 1
+            # Pure red Late band.
+            if r >= 180 and g <= 95 and b <= 110 and r >= g + 70 and bright >= 175:
+                red += 1
+            # Yellow / gold / amber / warm orange → Early.
+            elif (
+                r >= 120 and g >= 65 and b <= 165
+                and r >= b + 10 and g >= b + 2
+                and r + g >= 200
+                and g >= 50
+            ):
+                yellow += 1
+            # Bright gray / silver / white flash glyphs → Early (color-only);
+            # text "Late" still forces Late in fuse/observe.
+            elif chroma <= 32 and bright >= 175:
+                gray += 1
             else:
-                total -= 1  # ignore green/gray/white (was false Excellent flood)
+                total -= 1
                 continue
-    if total < 8:
+    if total < 5:
         return None, 0.0, ""
-    scores = {
-        "early": early,
-        "late": late,
-        "slightly_late": slightly_late,
-    }
-    # Yellow present → never call Late.
-    if early > 0 and (late + slightly_late) > 0 and early >= 0.25 * (early + late + slightly_late):
-        scores["late"] = 0
-        scores["slightly_late"] = 0
-    grade = max(scores, key=scores.get)
-    votes = scores[grade]
-    if votes < max(5, total * 0.22):
+    # Pick dominant flash hue among red / yellow / gray.
+    hue_votes = {"red": red, "yellow": yellow, "gray": gray}
+    hue = max(hue_votes, key=hue_votes.get)
+    votes = hue_votes[hue]
+    if votes < 3:
         return None, 0.0, ""
     share = votes / max(total, 1)
-    if grade in ("late", "slightly_late") and share < 0.50:
+    conf = min(0.92, 0.32 + share * 0.72)
+    # Yellow or gray flash → Early (+5). Red flash → Late (−5).
+    # (Text Early/Late still remaps any hue in observe_grade.)
+    if hue in ("yellow", "gray"):
+        if share < 0.22 and red >= yellow + gray:
+            return "late", conf, "red"
+        return "early", conf, hue
+    # red dominant
+    if yellow + gray > 0 and (yellow + gray) >= red * 0.85:
+        # Mixed warm flash with red — prefer Early (gold often has red channel).
+        return "early", conf, "yellow" if yellow >= gray else "gray"
+    if share < 0.45:
         return None, 0.0, ""
-    conf = min(0.90, 0.30 + share * 0.72)
-    color_name = {
-        "early": "yellow",
-        "late": "red",
-        "slightly_late": "orange",
-    }.get(grade, grade)
-    return grade, conf, color_name
+    return "late", conf, "red"
 
 
 def _winrt_ocr_available():
@@ -1389,7 +1397,7 @@ class TimingFlashOCR:
             time.sleep(0.10)
             best_text = (None, 0.0, "")
             best_color = (None, 0.0, "")
-            deadline = time.perf_counter() + 1.25
+            deadline = time.perf_counter() + 1.55
             while time.perf_counter() < deadline:
                 with self._lock:
                     if not self._want or self._gen != gen:
@@ -1411,15 +1419,10 @@ class TimingFlashOCR:
                     self.detail = "ocr: ROI too small"
                     time.sleep(0.07)
                     continue
-                # Flash core: yellow→Early / red→Late only. Never color Excellent
-                # (green/gray UI was flooding every shot as Excellent 90%).
+                # Flash core: red/yellow/gray → Early or Late (never Excellent-by-color).
                 fw, fh, flash = crop_flash_core(cw, ch, crop)
                 c_grade, c_conf, c_name = color_grade_flash(fw, fh, flash)
                 if c_grade == "excellent":
-                    debug_log(
-                        f"ocr flash Excellent ignored (need text) hue={c_name} "
-                        f"{c_conf:.0%} core={fw}x{fh}"
-                    )
                     c_grade, c_conf, c_name = None, 0.0, ""
                 if c_grade in ("early", "slightly_early", "late", "slightly_late") and c_conf > best_color[1]:
                     best_color = (c_grade, c_conf, f"(flash:{c_name})")
@@ -1553,14 +1556,19 @@ class AdaptiveLearner:
             return False
         raw = (text or "").strip()
         blob = f"{grade or ''} {raw}".lower()
-        # Prefer text "Early" even if color fused as Late — Early can never go negative.
+        # Text wins: Early/Late words remap any flash hue (red/yellow/gray).
         if re.search(r"\bearly\b", blob) or "slightly early" in blob:
             grade = "early" if "slightly" not in blob else "slightly_early"
+        elif re.search(r"\blate\b", blob) or "slightly late" in blob:
+            grade = "late" if "slightly" not in blob else "slightly_late"
         if not grade or grade not in GRADE_NUDGE_S:
             self.note = "ocr learn: no grade"
             return False
         is_flash = raw.startswith("(flash:")
-        is_color = raw.startswith("(color:")  # legacy jersey-wide samples — never Late
+        is_color = raw.startswith("(color:")  # jersey-wide — block Late
+        flash_hue = ""
+        if is_flash and ":" in raw:
+            flash_hue = raw[raw.find(":") + 1:].rstrip(")").strip().lower()
         is_agree = (
             "+(flash:" in raw or "+(color:" in raw
             or (not is_flash and not is_color and ("(flash:" in raw or "(color:" in raw))
@@ -1571,19 +1579,19 @@ class AdaptiveLearner:
         elif is_flash or is_color:
             kind = "flash" if is_flash else "color"
             if grade in ("late", "slightly_late"):
-                # Jersey-wide (color:) Late blocked; flash-core Late only at high conf.
-                if is_color or not is_flash:
+                if is_color and not is_flash:
                     self.note = (
-                        f"ocr learn: color-only {GRADE_LABELS.get(grade, grade)} ignored "
-                        f"({confidence:.0%}) — need OCR text Late or flash-core ≥{OCR_COLOR_LATE_MIN:.0%}"
+                        f"ocr learn: jersey color Late ignored ({confidence:.0%}) — "
+                        f"need flash/text Late"
                     )
                     debug_log(self.note)
                     return False
+                # Red/yellow/gray Late flash → same floor as Early (+5).
                 need = OCR_COLOR_LATE_MIN
             elif grade in ("early", "slightly_early"):
+                # Red/yellow/gray Early flash → hard +5.
                 need = OCR_COLOR_LEARN_MIN
             elif grade == "excellent":
-                # Color/flash Excellent is unsafe (meter short of green → false Excellent).
                 self.note = (
                     f"ocr learn: color/flash Excellent ignored ({confidence:.0%}) — "
                     f"need OCR text Excellent"
@@ -1601,40 +1609,42 @@ class AdaptiveLearner:
                 self.note = "ocr learn: empty text — no change"
                 debug_log(self.note)
                 return False
-            # Mid-conf Early/Late text is the primary Learn path.
             if grade in ("early", "slightly_early", "late", "slightly_late"):
                 need = OCR_TEXT_LEARN_MIN
-            # Excellent only from real flash text (not "(flash:green)").
             if grade == "excellent" and (
                 raw.startswith("(") or "excellent" not in raw.lower() and "perfect" not in raw.lower()
             ):
-                # Allow if grade came from parse of garbled excell* stored as text without word
                 if "excell" not in raw.lower() and "perfect" not in raw.lower():
                     self.note = "ocr learn: Excellent without text — no change"
                     debug_log(self.note)
                     return False
-        # Early is sacred: any Early grade/text at ≥ floor always applies +5 (never skip/neg).
         is_early = grade in ("early", "slightly_early") or bool(re.search(r"\bearly\b", blob))
+        is_late = grade in ("late", "slightly_late") or bool(re.search(r"\blate\b", blob))
+        if is_early and is_late:
+            # "slightly early" contains neither conflict; prefer explicit word order.
+            is_late = "late" in blob and "early" not in blob
+            is_early = not is_late and ("early" in blob)
         if is_early:
             grade = "slightly_early" if "slightly" in blob and "early" in blob else "early"
             need = min(need, OCR_COLOR_LEARN_MIN if (is_flash or is_color) else OCR_TEXT_LEARN_MIN)
+        elif is_late:
+            grade = "slightly_late" if "slightly" in blob and "late" in blob else "late"
+            need = min(need, OCR_COLOR_LATE_MIN if is_flash else OCR_TEXT_LEARN_MIN)
         if confidence < need:
             self.note = (
                 f"ocr learn: low conf {confidence:.0%} "
-                f"({GRADE_LABELS.get(grade, grade)} {kind}) — need ≥{need:.0%}"
+                f"({GRADE_LABELS.get(grade, grade)} {kind}"
+                f"{'/' + flash_hue if flash_hue else ''}) — need ≥{need:.0%}"
             )
             debug_log(self.note)
             return False
-        # Hard sign lock: Early family always +5 ms (never negative).
+        # Hard sign lock: Early +5 (any flash hue); Late −5 (any flash hue).
         if is_early:
             step = 0.005
-            grade = "early" if grade not in ("early", "slightly_early") else grade
-        elif grade in ("late", "slightly_late"):
+        elif is_late:
             step = -0.005
         else:
             step = float(GRADE_NUDGE_S.get(grade, 0.0))
-        if is_early:
-            step = 0.005
         label = GRADE_LABELS.get(grade, grade)
         if abs(step) < 0.001:
             self.note = f"ocr: {label} ({confidence:.0%} {kind}) — no change"
@@ -1643,6 +1653,8 @@ class AdaptiveLearner:
         step = max(-0.005, min(0.005, step))
         if is_early:
             step = 0.005
+        elif is_late:
+            step = -0.005
         old = settings.release
         settings.release = round(min(2.0, max(0.20, settings.release + step)), 3)
         settings.archetype = "custom"
@@ -1650,10 +1662,10 @@ class AdaptiveLearner:
         cfg["archetype"] = "custom"
         settings.sync_target()
         self.shots += 1
-        # Explicit sign in log so Early→+ is auditable.
+        hue_bit = f"/{flash_hue}" if flash_hue else ""
         self.note = (
             f"ocr learn #{self.shots}: {old:.3f}→{settings.release:.3f}s "
-            f"nudge {step * 1000:+.0f} ms ({label}) [{kind} {confidence:.0%}]"
+            f"nudge {step * 1000:+.0f} ms ({label}) [{kind}{hue_bit} {confidence:.0%}]"
         )
         debug_log(self.note)
         return True
