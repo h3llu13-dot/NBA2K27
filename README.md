@@ -40,7 +40,8 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 - **Auto-Release** (off by default): **offline / practice only.** At the cue, clears shoot on the ViGEm virtual pad and sends a keyboard KEYUP for **KB SHOOT**.
 - **Cue source**: **Timer** (default open-loop), **Meter** (screen-pixel green watch), or **Both** (whichever fires first). No game memory.
 - **Adaptive Learn** (off by default): when explicitly ON, nudges release only from **manual** early/late feedback (never from Auto timer/meter cues, never below 0.20s). Leave OFF until in-game ViGEm release works.
-- **Xbox Macro** strip: same pad feeder, simpler UI — detect controller, hold X, auto-release at the timer.
+- **OCR Learn** (off by default): after Auto-Release, captures the on-screen Early / Excellent / Late timing flash (window pixels + Windows OCR) and nudges hold. Feedback only — never the release trigger. No game memory. Tune `ocr_roi` in `shot_timer_config.json` if grades miss.
+- **Xbox Macro** strip: same pad feeder, simpler UI — detect controller, hold X, auto-release at the timer; optional OCR Learn + last grade.
 - Meter result colours: green within 15 ms, orange within 40 ms, red beyond.
 
 ## Theme editor

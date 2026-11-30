@@ -14,7 +14,9 @@ By default it only READS your controller and the HOME / END keys. Optional Auto-
 and the standalone Xbox Macro (both off by default) are for offline / practice only:
 they mirror your Xbox pad through a ViGEm virtual controller and clear the shoot button
 at your release time. Keyboard KEYUP remains a fallback. HidHide is recommended so the
-game / Xbox Remote Play sees only the virtual pad.
+game / Xbox Remote Play sees only the virtual pad. Optional OCR Learn (off by default)
+reads the on-screen timing flash after release for Adaptive-style hold nudges — never
+as the release trigger.
 
 HOME hides or shows the full settings panel and the Xbox Macro strip together
 (one press clears both for in-game; another restores them). Use --xbox-macro for
@@ -22,12 +24,14 @@ the compact macro strip.
 """
 
 import argparse
+import asyncio
 import ctypes
 from ctypes import wintypes
 import json
 import math
 import os
 import queue
+import re
 import struct
 import sys
 import tempfile
@@ -132,6 +136,10 @@ DEFAULT_CONFIG = {
     "keyboard_shoot": "X",     # keyboard KEYUP fallback when Auto-Release / macro fires
     "cue_mode": "timer",       # timer | meter | both — meter uses on-screen pixels only (no game memory)
     "adaptive_learn": False,   # nudge release from HUD early/late (+ meter vs timer when Both)
+    # OCR Learn: after Auto-Release, read on-screen Early/Excellent/Late flash (feedback only — never the cue).
+    "ocr_learn": False,        # OFF until proven; capture + Learn nudge from timing-flash OCR
+    # Post-shot TIMING card (very top HUD): proven live band for TIMING EARLY|EXCELLENT|LATE.
+    "ocr_roi": [0.32, 0.00, 0.78, 0.20],
     # Extra hold for run / step-jump / contested: open-loop standing timing is too short for those anims.
     "motion_extra_ms": 140,    # added to cue when left stick engaged during the hold
     "contested_hold": False,   # when ON, always add motion_extra_ms (guarded standing / no stick)
@@ -171,6 +179,8 @@ def load_config():
     mode = str(cfg.get("cue_mode", "timer")).lower().strip()
     cfg["cue_mode"] = mode if mode in CUE_MODES else "timer"
     cfg["adaptive_learn"] = bool(cfg.get("adaptive_learn", False))
+    cfg["ocr_learn"] = bool(cfg.get("ocr_learn", False))
+    cfg["ocr_roi"] = _clean_ocr_roi(cfg.get("ocr_roi"))
     try:
         cfg["motion_extra_ms"] = int(min(400, max(0, int(cfg.get("motion_extra_ms", 140)))))
     except (TypeError, ValueError):
@@ -180,7 +190,58 @@ def load_config():
     if float(cfg.get("release", 0.41)) <= 0.051:
         cfg["release"] = 0.35
         cfg["adaptive_learn"] = False
+        cfg["ocr_learn"] = False
     return cfg
+
+
+# Prior ROIs that missed the top TIMING card — auto-migrate to default.
+_LEGACY_OCR_ROIS = {
+    (0.18, 0.2, 0.82, 0.55),
+    (0.18, 0.20, 0.82, 0.55),
+    (0.25, 0.14, 0.75, 0.44),
+    (0.3, 0.18, 0.7, 0.4),
+    (0.30, 0.18, 0.70, 0.40),
+    (0.24, 0.12, 0.76, 0.5),
+    (0.24, 0.12, 0.76, 0.50),
+    # Mid-court band — never contained the top TIMING / EARLY|EXCELLENT|LATE card.
+    (0.3, 0.28, 0.7, 0.55),
+    (0.30, 0.28, 0.70, 0.55),
+    (0.28, 0.22, 0.72, 0.5),
+    (0.28, 0.22, 0.72, 0.50),
+    (0.32, 0.34, 0.68, 0.58),
+    # Prior top band that still sat too low / too tall vs live TIMING EARLY crops.
+    (0.3, 0.04, 0.78, 0.28),
+    (0.30, 0.04, 0.78, 0.28),
+}
+
+# Fast hunt bands when primary ROI misses — top HUD only (skip Macro strip x<0.20).
+OCR_HUNT_BANDS = (
+    [0.32, 0.00, 0.72, 0.18],
+    [0.40, 0.00, 0.80, 0.18],
+    [0.35, 0.00, 0.75, 0.20],
+    [0.28, 0.00, 0.78, 0.22],
+    [0.45, 0.00, 0.85, 0.18],
+    [0.20, 0.00, 0.88, 0.24],
+)
+
+
+def _clean_ocr_roi(raw):
+    """Normalize OCR ROI to four clamped fractions of the game client area."""
+    default = list(DEFAULT_CONFIG["ocr_roi"])
+    try:
+        vals = [float(x) for x in list(raw)[:4]]
+    except (TypeError, ValueError):
+        return default
+    if len(vals) < 4:
+        return default
+    x0, y0, x1, y1 = [min(0.98, max(0.0, v)) for v in vals]
+    if x1 - x0 < 0.10 or y1 - y0 < 0.08:
+        return default
+    cleaned = [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)]
+    # Auto-migrate jersey-wide / failed bands to the flash-text ROI.
+    if tuple(cleaned) in _LEGACY_OCR_ROIS:
+        return default
+    return cleaned
 
 
 def save_config(cfg):
@@ -830,16 +891,43 @@ def _is_timing_green(b, g, r):
     return g >= 90 and g >= r + 20 and g >= b + 20 and g - max(r, b) >= 15
 
 
-def capture_client_bgr(hwnd):
-    """Return (width, height, BGR bytes) of a window client area via PrintWindow, or None."""
-    if not IS_WIN or not hwnd:
+def _bgr_mean_bright(width, height, bgr, step=48):
+    """Rough mean max-channel brightness (subsampled) — detect black/empty captures."""
+    if not bgr or width < 1 or height < 1:
+        return 0.0
+    total = bright = 0
+    row = width * 3
+    for y in range(0, height, step):
+        off = y * row
+        for x in range(0, width, step):
+            i = off + x * 3
+            if i + 2 >= len(bgr):
+                continue
+            bright += max(bgr[i] & 0xFF, bgr[i + 1] & 0xFF, bgr[i + 2] & 0xFF)
+            total += 1
+    return bright / max(total, 1)
+
+
+def _dibits_bgr(hdc, bmp, width, height):
+    """Read 24-bit BGR pixels from a GDI bitmap (tight rows, no stride padding)."""
+    bmi = BITMAPINFO()
+    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = width
+    bmi.bmiHeader.biHeight = -height  # top-down
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 24
+    bmi.bmiHeader.biCompression = 0
+    stride = (width * 3 + 3) & ~3
+    buf = (ctypes.c_char * (stride * height))()
+    if not gdi32.GetDIBits(hdc, bmp, 0, height, buf, ctypes.byref(bmi), 0):
         return None
-    try:
-        left, top, width, height = _rect(hwnd)
-    except Exception:
-        return None
-    if width < 80 or height < 80:
-        return None
+    raw = buf.raw
+    if stride == width * 3:
+        return raw
+    return b"".join(raw[i * stride:i * stride + width * 3] for i in range(height))
+
+
+def _capture_printwindow_bgr(hwnd, width, height):
     hdc = user32.GetDC(hwnd)
     if not hdc:
         return None
@@ -849,32 +937,86 @@ def capture_client_bgr(hwnd):
     ok = user32.PrintWindow(hwnd, mem, 2)  # PW_RENDERFULLCONTENT
     if not ok:
         ok = user32.PrintWindow(hwnd, mem, 0)
-    pixels = None
-    if ok:
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = width
-        bmi.bmiHeader.biHeight = -height  # top-down
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 24
-        bmi.bmiHeader.biCompression = 0
-        stride = ((width * 3 + 3) & ~3)
-        buf = (ctypes.c_char * (stride * height))()
-        if gdi32.GetDIBits(mem, bmp, 0, height, buf, ctypes.byref(bmi), 0):
-            # Tight BGR rows (drop stride padding) for simpler sampling.
-            raw = buf.raw
-            if stride == width * 3:
-                pixels = raw
-            else:
-                rows = [raw[i * stride:i * stride + width * 3] for i in range(height)]
-                pixels = b"".join(rows)
+    pixels = _dibits_bgr(mem, bmp, width, height) if ok else None
     gdi32.SelectObject(mem, old)
     gdi32.DeleteObject(bmp)
     gdi32.DeleteDC(mem)
     user32.ReleaseDC(hwnd, hdc)
-    if not pixels:
+    return pixels
+
+
+def _capture_bitblt_bgr(hwnd, left, top, width, height):
+    """Screen BitBlt of the client rect — works when PrintWindow blacks out DX frames."""
+    screen = user32.GetDC(0)
+    if not screen:
         return None
-    return width, height, pixels
+    mem = gdi32.CreateCompatibleDC(screen)
+    bmp = gdi32.CreateCompatibleBitmap(screen, width, height)
+    old = gdi32.SelectObject(mem, bmp)
+    ok = gdi32.BitBlt(mem, 0, 0, width, height, screen, int(left), int(top), 0x00CC0020)
+    pixels = _dibits_bgr(mem, bmp, width, height) if ok else None
+    gdi32.SelectObject(mem, old)
+    gdi32.DeleteObject(bmp)
+    gdi32.DeleteDC(mem)
+    user32.ReleaseDC(0, screen)
+    return pixels
+
+
+def capture_client_bgr(hwnd):
+    """Return (width, height, BGR bytes) of the game client. PrintWindow, else screen BitBlt."""
+    if not IS_WIN or not hwnd:
+        return None
+    try:
+        left, top, width, height = _rect(hwnd)
+    except Exception:
+        return None
+    if width < 80 or height < 80:
+        return None
+    pw = _capture_printwindow_bgr(hwnd, width, height)
+    pw_bright = _bgr_mean_bright(width, height, pw) if pw else 0.0
+    # DX titles often PrintWindow as near-black; BitBlt the on-screen client instead.
+    if pw is None or pw_bright < 12.0:
+        blt = _capture_bitblt_bgr(hwnd, left, top, width, height)
+        if blt:
+            return width, height, blt
+        if pw:
+            return width, height, pw
+        return None
+    # Prefer richer frame when both succeed (BitBlt can beat a washed PrintWindow).
+    blt = _capture_bitblt_bgr(hwnd, left, top, width, height)
+    if blt:
+        blt_bright = _bgr_mean_bright(width, height, blt)
+        if blt_bright > pw_bright + 8.0:
+            return width, height, blt
+    return width, height, pw
+
+
+def capture_game_bgr_for_ocr(hwnd):
+    """Capture game pixels for TIMING OCR — PrintWindow first so overlays/browsers can't win.
+
+    BitBlt of the client rect includes whatever is visually on top (Firefox, Macro HUD).
+    That regression made WinRT read 'pull requests' / '.44.' instead of TIMING EARLY/LATE.
+    PrintWindow of NBA2K27 hwnd returns the game's own frame (proven to include the
+    top TIMING card). Only fall back to BitBlt when PrintWindow is near-black.
+    """
+    if not IS_WIN or not hwnd:
+        return None
+    try:
+        left, top, width, height = _rect(hwnd)
+    except Exception:
+        return None
+    if width < 80 or height < 80:
+        return None
+    pw = _capture_printwindow_bgr(hwnd, width, height)
+    pw_bright = _bgr_mean_bright(width, height, pw) if pw else 0.0
+    if pw is not None and pw_bright >= 10.0:
+        return width, height, pw
+    blt = _capture_bitblt_bgr(hwnd, left, top, width, height)
+    if blt:
+        return width, height, blt
+    if pw:
+        return width, height, pw
+    return None
 
 
 def sample_green_ratio(hwnd, rect=None):
@@ -972,6 +1114,475 @@ class MeterCue:
             return self._armed and self.hits >= 2 and not self._err
 
 
+# --------------------------------------------------------------------------- timing-flash OCR (screen capture only — feedback, never the release cue)
+GRADE_LABELS = {
+    "early": "Early",
+    "slightly_early": "Slightly early",
+    "excellent": "Excellent",
+    "slightly_late": "Slightly late",
+    "late": "Late",
+}
+# Direct hold nudge (seconds) from OCR/color grade. Early → longer; Late → shorter.
+GRADE_NUDGE_S = {
+    "early": 0.005,
+    "slightly_early": 0.005,
+    "excellent": 0.0,
+    "slightly_late": -0.005,
+    "late": -0.005,
+}
+# Keep alias for any callers still expecting GRADE_ERR_S (sign flipped vs nudge).
+GRADE_ERR_S = {
+    "early": -0.005,
+    "slightly_early": -0.005,
+    "excellent": 0.0,
+    "slightly_late": 0.005,
+    "late": 0.005,
+}
+OCR_TEXT_LEARN_MIN = 0.45  # TIMING-panel Early/Late/Excellent text
+# Color-only (flash:gray/red) must NEVER nudge — gray chrome was inventing Late on real EARLY.
+
+
+def crop_bgr_roi(width, height, data, roi):
+    """Crop tight BGR bytes to an ROI given as client fractions [x0,y0,x1,y1]."""
+    x0, y0, x1, y1 = _clean_ocr_roi(roi)
+    xa, xb = int(width * x0), int(width * x1)
+    ya, yb = int(height * y0), int(height * y1)
+    xa, ya = max(0, xa), max(0, ya)
+    xb, yb = min(width, max(xa + 8, xb)), min(height, max(ya + 8, yb))
+    row = width * 3
+    out = bytearray()
+    for y in range(ya, yb):
+        off = y * row + xa * 3
+        out.extend(data[off:off + (xb - xa) * 3])
+    return xb - xa, yb - ya, bytes(out)
+
+
+def bgr_to_bmp24(width, height, bgr):
+    """Encode top-down 24-bit BMP (no Pillow) for Windows.Media.Ocr."""
+    row = width * 3
+    stride = (row + 3) & ~3
+    pixels = bytearray(stride * height)
+    for y in range(height):
+        src = y * row
+        dst = y * stride
+        pixels[dst:dst + row] = bgr[src:src + row]
+    dib = 40 + len(pixels)
+    header = struct.pack(
+        "<2sIHHIIiiHHIIiiII",
+        b"BM", 14 + dib, 0, 0, 14 + 40,
+        40, width, -height, 1, 24, 0, len(pixels), 0, 0, 0, 0,
+    )
+    return header + pixels
+
+
+def crop_flash_core(width, height, bgr):
+    """Keep the upper-center of an OCR crop — timing glyphs, not jersey/UI below."""
+    if width < 24 or height < 16 or not bgr:
+        return width, height, bgr
+    x0, x1 = int(width * 0.12), int(width * 0.88)
+    y0, y1 = int(height * 0.02), int(height * 0.65)
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(width, max(x0 + 8, x1)), min(height, max(y0 + 8, y1))
+    row = width * 3
+    out = bytearray()
+    for y in range(y0, y1):
+        off = y * row + x0 * 3
+        out.extend(bgr[off:off + (x1 - x0) * 3])
+    return x1 - x0, y1 - y0, bytes(out)
+
+
+def contrast_flash_bgr(width, height, bgr):
+    """Force bright flash pixels to white on black — helps WinRT read 2K timing text."""
+    out = bytearray(len(bgr))
+    for i in range(0, len(bgr), 3):
+        b, g, r = bgr[i] & 0xFF, bgr[i + 1] & 0xFF, bgr[i + 2] & 0xFF
+        if max(r, g, b) >= 155:
+            out[i:i + 3] = b"\xff\xff\xff"
+        else:
+            out[i:i + 3] = b"\x00\x00\x00"
+    return bytes(out)
+
+
+def upscale2_bgr(width, height, bgr):
+    """Nearest-neighbor 2× upscale (no Pillow) so OCR sees larger glyphs."""
+    ow, oh = width * 2, height * 2
+    out = bytearray(ow * oh * 3)
+    row = width * 3
+    for y in range(height):
+        for x in range(width):
+            i = y * row + x * 3
+            pix = bgr[i:i + 3]
+            for dy in (0, 1):
+                base = ((y * 2 + dy) * ow + x * 2) * 3
+                out[base:base + 3] = pix
+                out[base + 3:base + 6] = pix
+    return ow, oh, bytes(out)
+
+
+def ocr_timing_text_fast(width, height, bgr):
+    """Single raw WinRT pass — hunt must finish while the TIMING card is still up."""
+    if not _winrt_ocr_available() or width < 8 or height < 8:
+        return "", None, 0.0
+    try:
+        text = winrt_ocr_bmp_sync(bgr_to_bmp24(width, height, bgr))
+    except Exception:
+        return "", None, 0.0
+    grade, conf = parse_timing_grade(text)
+    return text or "", grade, conf
+
+
+def ocr_timing_text(width, height, bgr):
+    """WinRT OCR for TIMING panel text. Raw first (fast path), then contrast backup."""
+    if not _winrt_ocr_available() or width < 8 or height < 8:
+        return "", None, 0.0
+    text, grade, conf = ocr_timing_text_fast(width, height, bgr)
+    if grade and conf >= 0.70:
+        return text, grade, conf
+    best_text, best_grade, best_conf = text, grade, conf
+    try:
+        c_pix = contrast_flash_bgr(width, height, bgr)
+        t2, g2, c2 = ocr_timing_text_fast(width, height, c_pix)
+        if g2 and c2 > (best_conf or 0.0):
+            return t2, g2, c2
+        if t2 and not best_text:
+            best_text = t2
+    except Exception:
+        pass
+    return best_text, best_grade, best_conf
+
+
+def _ocr_text_is_pollution(t):
+    """True when OCR grabbed Macro/Cursor/browser chrome instead of the TIMING card."""
+    if not t:
+        return False
+    markers = (
+        "vigem", "steam input", "hidhide", "standing base", "tune roi",
+        "resolution", "contested off", "fresh agent", "pull request",
+        "ocr learn", "ocr grade", "xbox macro", "automations", "pythonw",
+        "ms late", "ms early", "shoot latched", "feeder",
+    )
+    if any(m in t for m in markers):
+        return True
+    if re.search(r"\d+\s*ms\s+(late|early)", t):
+        return True
+    # Long dumps without the TIMING label are almost never the shot-feedback card.
+    letters = re.sub(r"[^a-z]+", "", t)
+    if len(letters) > 48 and "timing" not in t:
+        return True
+    return False
+
+
+def parse_timing_grade(text):
+    """Map TIMING-panel OCR text → (grade_key, confidence) or (None, 0).
+
+    Prefers post-shot HUD words: EXCELLENT / EARLY / LATE (ignores TIMING / COVERAGE).
+    Never invents a grade from garbage like "i", Macro "ms late", or Cursor chat.
+    """
+    if not text:
+        return None, 0.0
+    raw = text.strip()
+    # Refuse tiny / punctuation junk before any fuzzy match.
+    letters = re.sub(r"[^a-zA-Z]+", "", raw)
+    if len(letters) < 4:
+        return None, 0.0
+    t_full = re.sub(r"[^a-z ]+", " ", raw.lower())
+    t_full = re.sub(r"\s+", " ", t_full).strip()
+    if _ocr_text_is_pollution(t_full):
+        return None, 0.0
+    t = t_full
+    # Drop HUD chrome so COVERAGE / TIMING labels do not confuse grade matching.
+    t = re.sub(r"\b(timings?|coverage|wide|open|contested|semi)\b", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    # Common OCR slips on 2K TIMING fonts.
+    t = (t.replace("earlh", "early").replace("excelent", "excellent")
+         .replace("exceilent", "excellent").replace("excell ent", "excellent")
+         .replace("exceli", "excellent").replace("excelli", "excellent")
+         .replace("sljghtly", "slightly").replace("slightiy", "slightly")
+         .replace("1ate", "late"))
+    compact = t.replace(" ", "")
+    if len(compact) < 4:
+        return None, 0.0
+    # EARLY before LATE — never let a false late substring invert a real early.
+    if "slightly" in t and "early" in t:
+        return "slightly_early", 0.90
+    if "excellent" in t or "perfect" in t or compact.startswith("excell"):
+        return "excellent", 0.92
+    if re.search(r"\bearly\b", t) or "early" in compact or compact.startswith("earl"):
+        return "early", 0.90
+    if "slightly" in t and "late" in t:
+        return "slightly_late", 0.90
+    if re.search(r"\blate\b", t) or compact == "late" or re.search(r"(^|[^a-z])late($|[^a-z])", compact):
+        return "late", 0.90
+    # Loose contains (still learnable) — Early still wins over Late if both appear.
+    if "excell" in compact or compact.startswith("excel"):
+        return "excellent", 0.75
+    if "earl" in compact:
+        return "early", 0.70
+    if "late" in compact and "early" not in compact and "earl" not in compact:
+        return "late", 0.70
+    return None, 0.0
+
+
+def color_grade_fallback(width, height, bgr):
+    """Map 2K flash hue → grade when OCR text is empty. Screen pixels only.
+
+    Hard map (no fuse / no meter tip):
+      Red / coral / warm amber → Early (+5)
+      Gray / silver flash → Late (−5)
+    Green stays Excellent (0). Never invent Excellent from gray.
+    Returns (grade, conf, color_name) or (None, 0.0, '').
+    """
+    if width < 8 or height < 8 or not bgr:
+        return None, 0.0, ""
+    step = max(1, min(width, height) // 56)
+    red = gray = yellow = green = total = 0
+    row = width * 3
+    for y in range(0, height, step):
+        off = y * row
+        for x in range(0, width, step):
+            i = off + x * 3
+            if i + 2 >= len(bgr):
+                continue
+            b, g, r = bgr[i] & 0xFF, bgr[i + 1] & 0xFF, bgr[i + 2] & 0xFF
+            bright = max(r, g, b)
+            if bright < 110:
+                continue
+            total += 1
+            chroma = max(abs(r - g), abs(g - b), abs(r - b))
+            # Red / coral / orange-red → Early.
+            if r >= 140 and g <= 145 and b <= 130 and r >= g + 25 and bright >= 145:
+                red += 1
+            # Yellow / gold / amber → Early (same family as red).
+            elif (
+                r >= 130 and g >= 95 and b <= 140
+                and r >= b + 15 and g >= b
+                and (r + g) >= 240
+            ):
+                yellow += 1
+            # Bright gray / silver flash → Late (not Excellent).
+            elif chroma <= 42 and bright >= 140:
+                gray += 1
+            # Green → Excellent only.
+            elif g >= 140 and g >= r + 12 and g >= b + 12:
+                green += 1
+            else:
+                total -= 1
+                continue
+    if total < 3:
+        return None, 0.0, ""
+    votes = {"red": red, "yellow": yellow, "gray": gray, "green": green}
+    hue = max(votes, key=votes.get)
+    n = votes[hue]
+    if n < 2:
+        return None, 0.0, ""
+    share = n / max(total, 1)
+    conf = min(0.92, 0.30 + share * 0.75)
+    if hue in ("red", "yellow"):
+        if share < 0.12:
+            return None, 0.0, ""
+        return "early", conf, hue
+    if hue == "gray":
+        if share < 0.14:
+            return None, 0.0, ""
+        return "late", conf, "gray"
+    # green
+    if share < 0.28:
+        return None, 0.0, ""
+    return "excellent", conf, "green"
+
+
+def _winrt_ocr_available():
+    try:
+        from winrt.windows.media.ocr import OcrEngine  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+async def _winrt_ocr_bmp(bmp_bytes):
+    """Recognize text in a BMP via Windows.Media.Ocr. Returns raw text or ''."""
+    from winrt.system import Array, UInt8
+    from winrt.windows.graphics.imaging import BitmapDecoder
+    from winrt.windows.media.ocr import OcrEngine
+    from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
+
+    eng = OcrEngine.try_create_from_user_profile_languages()
+    if eng is None:
+        return ""
+    stream = InMemoryRandomAccessStream()
+    writer = DataWriter(stream)
+    writer.write_bytes(Array(UInt8, bmp_bytes))
+    await writer.store_async()
+    await writer.flush_async()
+    writer.detach_stream()
+    stream.seek(0)
+    decoder = await BitmapDecoder.create_async(stream)
+    soft = await decoder.get_software_bitmap_async()
+    result = await eng.recognize_async(soft)
+    return (result.text or "").strip()
+
+
+def winrt_ocr_bmp_sync(bmp_bytes):
+    """Sync wrapper — runs a private event loop (OCR worker thread only)."""
+    try:
+        return asyncio.run(_winrt_ocr_bmp(bmp_bytes))
+    except Exception as exc:
+        debug_log(f"OCR winrt error: {type(exc).__name__}: {exc}")
+        return ""
+
+
+class TimingFlashOCR:
+    """Post-release screen OCR of 2K Early/Excellent/Late flash. Never triggers release."""
+
+    def __init__(self):
+        self.detail = "ocr idle"
+        self.last_grade = None
+        self.last_label = ""
+        self.last_conf = 0.0
+        self.last_text = ""
+        self.backend = "winrt" if _winrt_ocr_available() else "color"
+        self._lock = threading.Lock()
+        self._gen = 0
+        self._want = False
+        self._events = None
+        self._roi = list(DEFAULT_CONFIG["ocr_roi"])
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="timing-ocr")
+        self._thread.start()
+
+    def arm(self, events, roi=None):
+        """Start watching for the timing flash after an Auto-Release cue."""
+        with self._lock:
+            self._gen += 1
+            self._want = True
+            self._events = events
+            if roi is not None:
+                self._roi = _clean_ocr_roi(roi)
+            self.detail = f"ocr armed ({self.backend})"
+            gen = self._gen
+        debug_log(f"OCR arm backend={self.backend} roi={self._roi}")
+        return gen
+
+    def stop(self):
+        with self._lock:
+            self._want = False
+
+    def _scan_bands(self, width, height, data, bands, fast=True):
+        """OCR a list of ROI bands. fast=raw-only (hunt); else raw+contrast backup."""
+        text, grade, conf, hit_roi = "", None, 0.0, None
+        ocr_fn = ocr_timing_text_fast if fast else ocr_timing_text
+        for band in bands:
+            cw, ch, crop = crop_bgr_roi(width, height, data, band)
+            if cw < 16 or ch < 12:
+                continue
+            try:
+                t2, g2, c2 = ocr_fn(cw, ch, crop)
+            except Exception as exc:
+                self.detail = f"ocr error: {type(exc).__name__}"
+                debug_log(self.detail)
+                continue
+            if g2 and c2 > (conf or 0.0):
+                text, grade, conf, hit_roi = t2, g2, c2, list(band)
+                if conf >= 0.70:
+                    return text, grade, conf, hit_roi
+            elif t2 and not text:
+                letters = re.sub(r"[^a-zA-Z]+", "", t2 or "")
+                if len(letters) >= 4 and not _ocr_text_is_pollution(
+                    re.sub(r"[^a-z ]+", " ", (t2 or "").lower())
+                ):
+                    text = t2
+        return text, grade, conf, hit_roi
+
+    def _loop(self):
+        while True:
+            with self._lock:
+                want, gen, events, roi = self._want, self._gen, self._events, list(self._roi)
+            if not want or events is None:
+                time.sleep(0.05)
+                continue
+            # TIMING card appears near the very top shortly after release — be fast.
+            time.sleep(0.22)
+            best = (None, 0.0, "", None)  # grade, conf, text, roi
+            deadline = time.perf_counter() + 3.0
+            scans = 0
+            while time.perf_counter() < deadline:
+                with self._lock:
+                    if not self._want or self._gen != gen:
+                        break
+                    hwnd = GAME_TARGET.get("hwnd")
+                    roi = list(self._roi)
+                if not hwnd:
+                    self.detail = "ocr: no game window"
+                    time.sleep(0.04)
+                    continue
+                # PrintWindow-first — BitBlt sees Macro/Cursor and invents false Late.
+                cap = capture_game_bgr_for_ocr(hwnd)
+                if not cap:
+                    self.detail = "ocr: capture failed"
+                    time.sleep(0.04)
+                    continue
+                width, height, data = cap
+                # 1) Primary ROI (raw-only — card fades in <2s; slow multi-variant missed it).
+                text, grade, conf, hit_roi = self._scan_bands(
+                    width, height, data, [roi], fast=True
+                )
+                # 2) Auto-locate wider top hunt if primary misses.
+                if not grade:
+                    text2, g2, c2, hit2 = self._scan_bands(
+                        width, height, data, list(OCR_HUNT_BANDS), fast=True
+                    )
+                    if g2 and c2 > (conf or 0.0):
+                        text, grade, conf, hit_roi = text2, g2, c2, hit2
+                    elif text2 and not text:
+                        text = text2
+                scans += 1
+                if grade and conf > best[1]:
+                    best = (grade, conf, text, hit_roi)
+                    self.detail = (
+                        f"ocr {GRADE_LABELS.get(grade, grade)} "
+                        f"{conf:.0%} text={text!r}"
+                    )
+                    debug_log(self.detail + (f" roi={hit_roi}" if hit_roi else ""))
+                    # Lock onto the winning band for the next shot.
+                    if hit_roi is not None:
+                        with self._lock:
+                            self._roi = _clean_ocr_roi(hit_roi)
+                        try:
+                            events.put(("ocr_roi", list(self._roi)))
+                        except Exception:
+                            pass
+                    if conf >= 0.55:
+                        break
+                else:
+                    if scans == 1 or scans % 4 == 0:
+                        mean_b = _bgr_mean_bright(width, height, data)
+                        debug_log(
+                            f"ocr scan#{scans} mean={mean_b:.0f} "
+                            f"text={text!r} best={best[0]}"
+                        )
+                    self.detail = f"ocr scanning… text={text!r}"
+                time.sleep(0.03)
+            with self._lock:
+                still = self._want and self._gen == gen
+                self._want = False
+            grade, conf, text, _hit = best
+            if still and grade:
+                self.last_grade = grade
+                self.last_label = GRADE_LABELS.get(grade, grade)
+                self.last_conf = conf
+                self.last_text = text
+                try:
+                    events.put(("ocr_grade", (grade, conf, text)))
+                except Exception:
+                    pass
+            elif still:
+                self.detail = "ocr: no grade (tune ROI / resolution)"
+                debug_log(self.detail)
+                try:
+                    events.put(("ocr_grade", (None, 0.0, self.detail)))
+                except Exception:
+                    pass
+
+
 class AdaptiveLearner:
     """Nudge base release from HUD early/late (and meter-vs-timer). Optional; no game memory."""
 
@@ -979,33 +1590,15 @@ class AdaptiveLearner:
         self.note = ""
         self.shots = 0
 
-    def observe(self, settings, cfg, actual_s, source="hud"):
-        """actual_s = hold duration when shoot cleared. Positive (actual-target) = late.
-
-        Never runs unless Adaptive Learn is explicitly ON. Never learns from our own
-        auto timer/meter cues (that was collapsing the big number toward 0.05s).
-        """
-        if not getattr(settings, "adaptive_learn", False):
-            return False
-        src = (source or "hud").lower()
-        # Auto cues fire at the target by design — noise must not move the dial.
-        if src in ("timer", "timer-fallback", "meter") or src.endswith("timer"):
-            self.note = "learn: idle (auto cue — release unchanged)"
-            return False
-        # Ignore huge manual holds when Auto was on but never fired.
-        if src == "manual" and settings.wants_auto() and actual_s > settings.target_s + 0.25:
-            self.note = "learn: skipped (auto expected; manual hold too long)"
-            return False
-        target = settings.target_s
-        err = actual_s - target
+    def _apply_step(self, settings, cfg, err, source):
+        """Shared safe nudge: ±12 ms/shot max, floor 0.20s, Custom archetype."""
         if abs(err) < 0.008:
             self.note = f"learn: on time ({err * 1000:+.0f} ms, {source})"
             return False
-        step = max(-0.015, min(0.015, -err * 0.25))
+        step = max(-0.012, min(0.012, -err * 0.30))
         if abs(step) < 0.001:
             return False
         old = settings.release
-        # Floor 0.20s so Learn can never collapse practice into unusable 0.05s.
         settings.release = round(min(2.0, max(0.20, settings.release + step)), 3)
         settings.archetype = "custom"
         cfg["release"] = settings.release
@@ -1019,8 +1612,97 @@ class AdaptiveLearner:
         debug_log(self.note)
         return True
 
+    def observe(self, settings, cfg, actual_s, source="hud"):
+        """actual_s = hold duration when shoot cleared. Positive (actual-target) = late.
+
+        Never runs unless Adaptive Learn is explicitly ON. Never learns from our own
+        auto timer/meter cues (that was collapsing the big number toward 0.05s).
+        """
+        if not getattr(settings, "adaptive_learn", False):
+            return False
+        src = (source or "hud").lower()
+        # Auto cues fire at the target by design — noise must not move the dial.
+        if src in ("timer", "timer-fallback", "meter", "timer-late") or src.endswith("timer"):
+            self.note = "learn: idle (auto cue — release unchanged)"
+            return False
+        # Ignore huge manual holds when Auto was on but never fired.
+        if src == "manual" and settings.wants_auto() and actual_s > settings.target_s + 0.25:
+            self.note = "learn: skipped (auto expected; manual hold too long)"
+            return False
+        return self._apply_step(settings, cfg, actual_s - settings.target_s, source)
+
+    def observe_grade(self, settings, cfg, grade, confidence=0.0, text=""):
+        """Nudge from TIMING-panel OCR text only. Never the release trigger.
+
+        Hard lock (never invert): EARLY → +5 ms, LATE → −5 ms, EXCELLENT → 0.
+        Color-only (flash:gray/red) is refused — it inverted real EARLY shots.
+        """
+        if not getattr(settings, "ocr_learn", False):
+            return False
+        raw = (text or "").strip()
+        # Re-parse TIMING words from OCR text — trust panel text over any grade key.
+        # Never nudge from a bare grade key without recoverable EARLY/LATE/EXCELLENT text.
+        text_grade, text_conf = parse_timing_grade(raw)
+        if text_grade:
+            grade = text_grade
+            confidence = max(float(confidence or 0.0), float(text_conf or 0.0))
+        elif raw.startswith("(flash:") or raw.startswith("(color:"):
+            self.note = (
+                f"ocr learn: refuse color-only {raw} — need TIMING text "
+                f"EARLY(+5)/LATE(−5)/EXCELLENT(0)"
+            )
+            debug_log(self.note)
+            return False
+        else:
+            self.note = (
+                f"ocr learn: refuse text={raw!r} — need TIMING EARLY(+5)/"
+                f"LATE(−5)/EXCELLENT(0)"
+            )
+            debug_log(self.note)
+            return False
+        if not grade or grade not in GRADE_NUDGE_S:
+            self.note = "ocr learn: no grade"
+            return False
+        if confidence < OCR_TEXT_LEARN_MIN:
+            self.note = (
+                f"ocr learn: low conf {confidence:.0%} "
+                f"({GRADE_LABELS.get(grade, grade)} text) — need ≥{OCR_TEXT_LEARN_MIN:.0%}"
+            )
+            debug_log(self.note)
+            return False
+        # Hard sign lock — never route through err / −err (that inverted the dial).
+        family = grade
+        if grade in ("early", "slightly_early"):
+            family, step = "early", 0.005
+        elif grade in ("late", "slightly_late"):
+            family, step = "late", -0.005
+        elif grade == "excellent":
+            family, step = "excellent", 0.0
+        else:
+            self.note = f"ocr learn: unknown grade {grade!r}"
+            return False
+        label = GRADE_LABELS.get(family, family)
+        if abs(step) < 0.001:
+            self.note = f"ocr: {label} ({confidence:.0%} text) — 0 ms [HARD-BLOCK]"
+            debug_log(self.note)
+            return False
+        old = settings.release
+        settings.release = round(min(2.0, max(0.20, settings.release + step)), 3)
+        settings.archetype = "custom"
+        cfg["release"] = settings.release
+        cfg["archetype"] = "custom"
+        settings.sync_target()
+        self.shots += 1
+        self.note = (
+            f"ocr learn #{self.shots}: {old:.3f}→{settings.release:.3f}s "
+            f"({label} {confidence:.0%} text {step * 1000:+.0f} ms)"
+        )
+        debug_log(self.note)
+        return True
+
 
 METER_CUE = MeterCue()
+TIMING_OCR = TimingFlashOCR()
 LEARNER = AdaptiveLearner()
 
 
@@ -1041,6 +1723,8 @@ class Settings:
         self.keyboard_shoot = cfg.get("keyboard_shoot", "X")
         self.cue_mode = cfg.get("cue_mode", "timer")
         self.adaptive_learn = bool(cfg.get("adaptive_learn", False))
+        self.ocr_learn = bool(cfg.get("ocr_learn", False))
+        self.ocr_roi = _clean_ocr_roi(cfg.get("ocr_roi"))
         try:
             self.motion_extra_ms = int(min(400, max(0, int(cfg.get("motion_extra_ms", 140)))))
         except (TypeError, ValueError):
@@ -1118,6 +1802,9 @@ class Timer(threading.Thread):
             )
             self.events.put(("cue", now))
             self.events.put(("release", (now - t0, source)))
+            # Feedback only: OCR the on-screen timing flash after Auto-Release (never the cue).
+            if getattr(self.s, "ocr_learn", False):
+                TIMING_OCR.arm(self.events, getattr(self.s, "ocr_roi", None))
         else:
             # HUD-only cue still records a result when the finger later lifts; flash now.
             self.events.put(("cue", now))
@@ -1905,10 +2592,23 @@ class Panel(QWidget):
         )
         self.learn_btn.toggled.connect(lambda on: self.set_attr("adaptive_learn", bool(on)))
         learn_row.addWidget(self.learn_btn)
+        self.ocr_btn = QPushButton("OCR Learn", objectName="pill", checkable=True)
+        self.ocr_btn.setChecked(bool(s.ocr_learn))
+        self.ocr_btn.setToolTip(
+            "OFF by default. After Auto-Release, captures the on-screen Early/Excellent/Late "
+            "flash (PrintWindow ROI + Windows OCR) and nudges hold. Never triggers release. "
+            "No game memory / DLL inject."
+        )
+        self.ocr_btn.toggled.connect(lambda on: self.set_attr("ocr_learn", bool(on)))
+        learn_row.addWidget(self.ocr_btn)
         self.learn_lbl = QLabel(objectName="status")
         self.learn_lbl.setWordWrap(True)
         learn_row.addWidget(self.learn_lbl, 1)
         v.addLayout(learn_row)
+        self.ocr_lbl = QLabel(objectName="status")
+        self.ocr_lbl.setWordWrap(True)
+        self.ocr_lbl.setText(f"{dot(self.t['muted'])} OCR grade: —")
+        v.addWidget(self.ocr_lbl)
 
         v.addWidget(QLabel("CONTESTED / ON-MOVE", objectName="cap"))
         motion_row = QHBoxLayout()
@@ -2144,6 +2844,7 @@ class Panel(QWidget):
         if macro is not None and key in (
             "release", "animation_speed", "auto_release", "xbox_macro",
             "contested_hold", "motion_extra_ms", "cue_mode", "adaptive_learn",
+            "ocr_learn",
         ):
             macro.sync()
 
@@ -2213,9 +2914,14 @@ class Panel(QWidget):
         col = self.t["accent"] if abs(diff) <= 15 else WARN if abs(diff) <= 40 else BAD
         word = "late" if diff > 0 else "early" if diff < 0 else "perfect"
         src = f" · {source}" if source and source != "hud" else ""
+        grade_bit = ""
+        if TIMING_OCR.last_label:
+            grade_bit = f" · OCR: {TIMING_OCR.last_label}"
         self.last.setText(
-            f'Last: <b style="color:{col}">{dur:.3f}s</b>  ({abs(diff):.0f} ms {word}{src})'
+            f'Last: <b style="color:{col}">{dur:.3f}s</b>  ({abs(diff):.0f} ms {word}{src}{grade_bit})'
         )
+        self._last_dur = dur
+        self._last_source = source
         if LEARNER.observe(self.s, self.cfg, dur, source=source or "hud"):
             save_config(self.cfg)
             self.show_value()
@@ -2225,6 +2931,49 @@ class Panel(QWidget):
             self.learn_lbl.setText(f"{dot(self.t['accent'])} {LEARNER.note}")
         elif self.s.adaptive_learn and LEARNER.note:
             self.learn_lbl.setText(f"{dot(self.t['muted'])} {LEARNER.note}")
+
+    def show_ocr_grade(self, grade, confidence, text=""):
+        """Update Last/OCR lines after post-release timing-flash OCR."""
+        if grade and grade in GRADE_LABELS:
+            label = GRADE_LABELS[grade]
+            col = self.t["accent"] if grade == "excellent" else WARN if "slightly" in grade else BAD
+            self.ocr_lbl.setText(
+                f'{dot(col)} OCR: <b style="color:{col}">{label}</b> '
+                f"({confidence:.0%})"
+                + (f" · {text}" if text and not text.startswith("(") else "")
+            )
+            dur = getattr(self, "_last_dur", None)
+            if dur is not None:
+                target = self.s.target_s
+                diff = (dur - target) * 1000
+                word = "late" if diff > 0 else "early" if diff < 0 else "perfect"
+                src = getattr(self, "_last_source", "hud")
+                src_bit = f" · {src}" if src and src != "hud" else ""
+                self.last.setText(
+                    f'Last: <b style="color:{col}">{dur:.3f}s</b>  '
+                    f'({abs(diff):.0f} ms {word}{src_bit} · OCR: {label})'
+                )
+        else:
+            self.ocr_lbl.setText(
+                f"{dot(WARN)} OCR: no grade — tune ROI / borderless resolution"
+                + (f" ({text})" if text else "")
+            )
+        changed = LEARNER.observe_grade(
+            self.s, self.cfg, grade, confidence, text=text
+        )
+        if changed:
+            save_config(self.cfg)
+            self.show_value()
+            i = self.arch.findData("custom")
+            if i >= 0:
+                self.arch.setCurrentIndex(i)
+            self.learn_lbl.setText(f"{dot(self.t['accent'])} {LEARNER.note}")
+        elif getattr(self.s, "ocr_learn", False) and LEARNER.note:
+            self.learn_lbl.setText(f"{dot(self.t['muted'])} {LEARNER.note}")
+        macro = getattr(self, "macro", None)
+        if macro is not None:
+            macro.set_last(self.last.text())
+            macro.refresh_status()
 
     # ---------------------------------------------------------------- game window
     def refresh_windows(self):
@@ -2379,10 +3128,17 @@ class XboxMacroBar(QWidget):
         )
         self.contested_btn.toggled.connect(self.set_contested)
         cont_row.addWidget(self.contested_btn, 1)
+        self.ocr_btn = QPushButton("OCR Learn", objectName="pill", checkable=True)
+        self.ocr_btn.setToolTip(
+            "OFF until proven. After Auto-Release, reads Early/Excellent/Late on screen "
+            "and nudges hold. OCR is feedback only — never the release trigger."
+        )
+        self.ocr_btn.toggled.connect(self.set_ocr_learn)
+        cont_row.addWidget(self.ocr_btn, 1)
+        v.addLayout(cont_row)
         self.motion_hint = QLabel(objectName="hint")
         self.motion_hint.setWordWrap(True)
-        cont_row.addWidget(self.motion_hint, 1)
-        v.addLayout(cont_row)
+        v.addWidget(self.motion_hint)
 
         self.status = QLabel(objectName="status")
         self.status.setWordWrap(True)
@@ -2390,6 +3146,9 @@ class XboxMacroBar(QWidget):
         self.last = QLabel("Last: —", objectName="status")
         self.last.setWordWrap(True)
         v.addWidget(self.last)
+        self.ocr_grade = QLabel("OCR grade: —", objectName="status")
+        self.ocr_grade.setWordWrap(True)
+        v.addWidget(self.ocr_grade)
         v.addWidget(QLabel("Hold shoot (X) → auto-releases at the timer via ViGEm. "
                            "HidHide ON + disable Steam Input for NBA 2K27 if shot stays held.",
                            objectName="hint", alignment=Qt.AlignCenter))
@@ -2416,9 +3175,22 @@ class XboxMacroBar(QWidget):
         self.contested_btn.setChecked(contested)
         self.contested_btn.setText(f"Contested +{extra} ms" if contested else "Contested +")
         self.contested_btn.blockSignals(False)
+        ocr_on = bool(getattr(self.s, "ocr_learn", False))
+        self.ocr_btn.blockSignals(True)
+        self.ocr_btn.setChecked(ocr_on)
+        self.ocr_btn.setText("OCR Learn ON" if ocr_on else "OCR Learn")
+        self.ocr_btn.blockSignals(False)
         self.motion_hint.setText(
             f"Stick/run auto +{extra} ms · standing base unchanged"
         )
+        if TIMING_OCR.last_label:
+            self.ocr_grade.setText(
+                f"OCR grade: {TIMING_OCR.last_label} ({TIMING_OCR.last_conf:.0%})"
+            )
+        elif ocr_on:
+            self.ocr_grade.setText(f"OCR grade: — · {TIMING_OCR.detail}")
+        else:
+            self.ocr_grade.setText("OCR grade: — (OCR Learn off)")
         self.refresh_status()
 
     def _commit_release(self, seconds):
@@ -2449,7 +3221,8 @@ class XboxMacroBar(QWidget):
                 bits.append(f"{dot(WARN)} No pad visible — plug in controller (reboot if Device Manager says pending).")
         mode = getattr(self.s, "cue_mode", "timer")
         bits.append(f"{dot(self.t['accent'])} Cue: {mode}"
-                    + (" · learn ON" if getattr(self.s, "adaptive_learn", False) else " · learn off"))
+                    + (" · learn ON" if getattr(self.s, "adaptive_learn", False) else " · learn off")
+                    + (" · OCR ON" if getattr(self.s, "ocr_learn", False) else " · OCR off"))
         extra = int(getattr(self.s, "motion_extra_ms", 140))
         if getattr(self.s, "contested_hold", False):
             bits.append(f"{dot(self.t['accent'])} Contested hold +{extra} ms")
@@ -2457,6 +3230,8 @@ class XboxMacroBar(QWidget):
             bits.append(f"{dot(self.t['muted'])} Motion/stick +{extra} ms (Contested off)")
         if self.s.uses_meter_cue() and METER_CUE.detail:
             bits.append(f"{dot(self.t['muted'])} Meter: {METER_CUE.detail}")
+        if getattr(self.s, "ocr_learn", False) and TIMING_OCR.detail:
+            bits.append(f"{dot(self.t['muted'])} OCR: {TIMING_OCR.detail}")
         if remote_play_running():
             bits.append(
                 f"{dot(WARN)} Xbox PC app running — this setup targets local Steam NBA2K27.exe, "
@@ -2482,6 +3257,16 @@ class XboxMacroBar(QWidget):
             self.panel.contested_btn.blockSignals(True)
             self.panel.contested_btn.setChecked(self.s.contested_hold)
             self.panel.contested_btn.blockSignals(False)
+
+    def set_ocr_learn(self, on):
+        self.s.ocr_learn = bool(on)
+        self.cfg["ocr_learn"] = self.s.ocr_learn
+        save_config(self.cfg)
+        self.sync()
+        if self.panel is not None and hasattr(self.panel, "ocr_btn"):
+            self.panel.ocr_btn.blockSignals(True)
+            self.panel.ocr_btn.setChecked(self.s.ocr_learn)
+            self.panel.ocr_btn.blockSignals(False)
 
     def nudge(self, d):
         apply_release_seconds(self, round(min(2.0, max(0.05, self.s.release + d)), 3))
@@ -2525,6 +3310,13 @@ def main(argv=None):
     cfg = load_config()
     if args.xbox_macro:
         cfg["xbox_macro"] = True
+        # Always keep OCR/hold diagnostics while Macro is the entrypoint.
+        debug_log._force = True
+        debug_log(
+            f"macro start ocr_learn={cfg.get('ocr_learn')} "
+            f"ocr_roi={cfg.get('ocr_roi')} backend="
+            f"{'winrt' if _winrt_ocr_available() else 'color'}"
+        )
     s = Settings(cfg)
     theme = clean_theme(cfg.get("theme"))
     hud = Hud(s, theme)
@@ -2594,6 +3386,29 @@ def main(argv=None):
                     hud.on_release(dur)
                     panel.show_result(dur, source=source)
                     macro.set_last(panel.last.text())
+                elif kind == "ocr_roi":
+                    # Auto-locate locked a working TIMING band — persist for next shots.
+                    cleaned = _clean_ocr_roi(val)
+                    s.ocr_roi = cleaned
+                    cfg["ocr_roi"] = cleaned
+                    save_config(cfg)
+                    debug_log(f"ocr roi locked {cleaned}")
+                elif kind == "ocr_grade":
+                    if isinstance(val, tuple):
+                        grade = val[0] if len(val) > 0 else None
+                        conf = float(val[1]) if len(val) > 1 else 0.0
+                        text = val[2] if len(val) > 2 else ""
+                    else:
+                        grade, conf, text = None, 0.0, ""
+                    panel.show_ocr_grade(grade, conf, text)
+                    if TIMING_OCR.last_label:
+                        macro.ocr_grade.setText(
+                            f"OCR grade: {TIMING_OCR.last_label} ({TIMING_OCR.last_conf:.0%})"
+                        )
+                    else:
+                        macro.ocr_grade.setText(
+                            f"OCR grade: — ({text or TIMING_OCR.detail})"
+                        )
         except queue.Empty:
             pass
 
