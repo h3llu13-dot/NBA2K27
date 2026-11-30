@@ -138,8 +138,8 @@ DEFAULT_CONFIG = {
     "adaptive_learn": False,   # nudge release from HUD early/late (+ meter vs timer when Both)
     # OCR Learn: after Auto-Release, read on-screen Early/Excellent/Late flash (feedback only — never the cue).
     "ocr_learn": False,        # OFF until proven; capture + Learn nudge from timing-flash OCR
-    # Post-shot TIMING panel (center): reads EXCELLENT / EARLY / LATE text for Learn ±5.
-    "ocr_roi": [0.30, 0.28, 0.70, 0.55],
+    # Post-shot TIMING card (top HUD / by scorebug): EXCELLENT / EARLY / LATE for Learn ±5.
+    "ocr_roi": [0.30, 0.04, 0.78, 0.28],
     # Extra hold for run / step-jump / contested: open-loop standing timing is too short for those anims.
     "motion_extra_ms": 140,    # added to cue when left stick engaged during the hold
     "contested_hold": False,   # when ON, always add motion_extra_ms (guarded standing / no stick)
@@ -194,7 +194,7 @@ def load_config():
     return cfg
 
 
-# Prior ROIs that missed the TIMING panel — auto-migrate to default.
+# Prior ROIs that missed the top TIMING card — auto-migrate to default.
 _LEGACY_OCR_ROIS = {
     (0.18, 0.2, 0.82, 0.55),
     (0.18, 0.20, 0.82, 0.55),
@@ -203,6 +203,12 @@ _LEGACY_OCR_ROIS = {
     (0.30, 0.18, 0.70, 0.40),
     (0.24, 0.12, 0.76, 0.5),
     (0.24, 0.12, 0.76, 0.50),
+    # Mid-court band — never contained the top TIMING / EARLY|EXCELLENT|LATE card.
+    (0.3, 0.28, 0.7, 0.55),
+    (0.30, 0.28, 0.70, 0.55),
+    (0.28, 0.22, 0.72, 0.5),
+    (0.28, 0.22, 0.72, 0.50),
+    (0.32, 0.34, 0.68, 0.58),
 }
 
 
@@ -972,6 +978,34 @@ def capture_client_bgr(hwnd):
     return width, height, pw
 
 
+def capture_game_bgr_for_ocr(hwnd):
+    """Capture game pixels for TIMING OCR — PrintWindow first so overlays/browsers can't win.
+
+    BitBlt of the client rect includes whatever is visually on top (Firefox, Macro HUD).
+    That regression made WinRT read 'pull requests' / '.44.' instead of TIMING EARLY/LATE.
+    PrintWindow of NBA2K27 hwnd returns the game's own frame (proven to include the
+    top TIMING card). Only fall back to BitBlt when PrintWindow is near-black.
+    """
+    if not IS_WIN or not hwnd:
+        return None
+    try:
+        left, top, width, height = _rect(hwnd)
+    except Exception:
+        return None
+    if width < 80 or height < 80:
+        return None
+    pw = _capture_printwindow_bgr(hwnd, width, height)
+    pw_bright = _bgr_mean_bright(width, height, pw) if pw else 0.0
+    if pw is not None and pw_bright >= 10.0:
+        return width, height, pw
+    blt = _capture_bitblt_bgr(hwnd, left, top, width, height)
+    if blt:
+        return width, height, blt
+    if pw:
+        return width, height, pw
+    return None
+
+
 def sample_green_ratio(hwnd, rect=None):
     """Fraction of timing-green pixels in a center ROI of the game window. Screen pixels only."""
     cap = capture_client_bgr(hwnd)
@@ -1173,18 +1207,17 @@ def upscale2_bgr(width, height, bgr):
 
 
 def ocr_timing_text(width, height, bgr):
-    """WinRT OCR for TIMING panel text. Contrast first (fast), then raw/upscale."""
+    """WinRT OCR for TIMING panel text. Raw first (proven), then contrast/upscale."""
     if not _winrt_ocr_available() or width < 8 or height < 8:
         return "", None, 0.0
-    variants = []
+    variants = [(width, height, bgr)]
     try:
-        # Bright TIMING glyphs on dark panel — contrast helps WinRT most.
+        # Green/white TIMING glyphs on dark card — contrast is backup only.
         variants.append((width, height, contrast_flash_bgr(width, height, bgr)))
     except Exception:
         pass
-    variants.append((width, height, bgr))
     try:
-        uw, uh, ub = upscale2_bgr(width, height, contrast_flash_bgr(width, height, bgr))
+        uw, uh, ub = upscale2_bgr(width, height, bgr)
         variants.append((uw, uh, ub))
     except Exception:
         pass
@@ -1207,23 +1240,30 @@ def ocr_timing_text(width, height, bgr):
 def parse_timing_grade(text):
     """Map TIMING-panel OCR text → (grade_key, confidence) or (None, 0).
 
-    Prefers post-shot HUD words: EXCELLENT / EARLY / LATE (ignores the TIMING label).
+    Prefers post-shot HUD words: EXCELLENT / EARLY / LATE (ignores TIMING / COVERAGE).
+    Never invents a grade from garbage like "i" or ".44.".
     """
     if not text:
         return None, 0.0
     raw = text.strip()
+    # Refuse tiny / punctuation junk before any fuzzy match.
+    letters = re.sub(r"[^a-zA-Z]+", "", raw)
+    if len(letters) < 4:
+        return None, 0.0
     t = re.sub(r"[^a-z ]+", " ", raw.lower())
     t = re.sub(r"\s+", " ", t).strip()
-    # Drop the HUD chrome word so it does not confuse grade matching.
-    t = re.sub(r"\btimings?\b", " ", t)
+    # Drop HUD chrome so COVERAGE / TIMING labels do not confuse grade matching.
+    t = re.sub(r"\b(timings?|coverage|wide|open|contested)\b", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
-    compact = t.replace(" ", "")
     # Common OCR slips on 2K TIMING fonts.
     t = (t.replace("earlh", "early").replace("excelent", "excellent")
          .replace("exceilent", "excellent").replace("excell ent", "excellent")
+         .replace("exceli", "excellent").replace("excelli", "excellent")
          .replace("sljghtly", "slightly").replace("slightiy", "slightly")
          .replace("1ate", "late"))
     compact = t.replace(" ", "")
+    if len(compact) < 4:
+        return None, 0.0
     # EARLY before LATE — never let a false late substring invert a real early.
     if "slightly" in t and "early" in t:
         return "slightly_early", 0.90
@@ -1233,10 +1273,10 @@ def parse_timing_grade(text):
         return "early", 0.90
     if "slightly" in t and "late" in t:
         return "slightly_late", 0.90
-    if re.search(r"\blate\b", t) or compact == "late" or re.search(r"(^|[^a-z])late$", compact):
+    if re.search(r"\blate\b", t) or compact == "late" or re.search(r"(^|[^a-z])late($|[^a-z])", compact):
         return "late", 0.90
     # Loose contains (still learnable) — Early still wins over Late if both appear.
-    if "excell" in compact:
+    if "excell" in compact or compact.startswith("excel"):
         return "excellent", 0.75
     if "earl" in compact:
         return "early", 0.70
@@ -1395,15 +1435,16 @@ class TimingFlashOCR:
             if not want or events is None:
                 time.sleep(0.05)
                 continue
-            # Prefer OCR of the post-shot TIMING / EXCELLENT|EARLY|LATE panel text.
-            time.sleep(0.12)  # panel fades in shortly after release
+            # Prefer OCR of the post-shot top TIMING card (EXCELLENT|EARLY|LATE).
+            time.sleep(0.18)  # shot-feedback card fades in near the scorebug
             best = (None, 0.0, "")
-            deadline = time.perf_counter() + 1.8
-            # TIMING card bands (center). Full crop for text — do not clip with flash-core.
+            deadline = time.perf_counter() + 2.2
+            # Top HUD bands (by scorebug). Full crop — do not clip with flash-core.
             roi_bands = [
                 list(roi),
-                [0.28, 0.22, 0.72, 0.50],
-                [0.32, 0.34, 0.68, 0.58],
+                [0.28, 0.03, 0.78, 0.26],
+                [0.35, 0.04, 0.82, 0.24],
+                [0.18, 0.03, 0.85, 0.32],
             ]
             scans = 0
             while time.perf_counter() < deadline:
@@ -1417,7 +1458,8 @@ class TimingFlashOCR:
                     self.detail = "ocr: no game window"
                     time.sleep(0.06)
                     continue
-                cap = capture_client_bgr(hwnd)
+                # PrintWindow-first — never let BitBlt pick Firefox/Macro over the TIMING card.
+                cap = capture_game_bgr_for_ocr(hwnd)
                 if not cap:
                     self.detail = "ocr: capture failed"
                     time.sleep(0.06)
@@ -1437,14 +1479,17 @@ class TimingFlashOCR:
                                 text, grade, conf = t2, g2, c2
                                 text_hit = True
                             elif t2 and not text:
-                                text = t2
+                                # Keep only plausible TIMING-ish scraps for the strip — not
+                                # browser chrome / punctuation junk that used to show as "i".
+                                letters = re.sub(r"[^a-zA-Z]+", "", t2 or "")
+                                if len(letters) >= 4:
+                                    text = t2
                         except Exception as exc:
                             self.detail = f"ocr error: {type(exc).__name__}"
                             debug_log(self.detail)
                     if text_hit and conf >= 0.70:
                         break
-                # Color is display-only hint — NEVER promote flash:gray/red to a Learn grade
-                # (gray chrome was labeling real TIMING EARLY as Late and decreasing the dial).
+                # Color is display-only — never a Learn grade (gray chrome inverted EARLY).
                 if not text_hit and scans == 0:
                     for band in roi_bands[:1]:
                         cw, ch, crop = crop_bgr_roi(width, height, data, band)
@@ -1556,6 +1601,7 @@ class AdaptiveLearner:
             return False
         raw = (text or "").strip()
         # Re-parse TIMING words from OCR text — trust panel text over any grade key.
+        # Never nudge from a bare grade key without recoverable EARLY/LATE/EXCELLENT text.
         text_grade, text_conf = parse_timing_grade(raw)
         if text_grade:
             grade = text_grade
@@ -1564,6 +1610,13 @@ class AdaptiveLearner:
             self.note = (
                 f"ocr learn: refuse color-only {raw} — need TIMING text "
                 f"EARLY(+5)/LATE(−5)/EXCELLENT(0)"
+            )
+            debug_log(self.note)
+            return False
+        else:
+            self.note = (
+                f"ocr learn: refuse text={raw!r} — need TIMING EARLY(+5)/"
+                f"LATE(−5)/EXCELLENT(0)"
             )
             debug_log(self.note)
             return False
@@ -3217,6 +3270,13 @@ def main(argv=None):
     cfg = load_config()
     if args.xbox_macro:
         cfg["xbox_macro"] = True
+        # Always keep OCR/hold diagnostics while Macro is the entrypoint.
+        debug_log._force = True
+        debug_log(
+            f"macro start ocr_learn={cfg.get('ocr_learn')} "
+            f"ocr_roi={cfg.get('ocr_roi')} backend="
+            f"{'winrt' if _winrt_ocr_available() else 'color'}"
+        )
     s = Settings(cfg)
     theme = clean_theme(cfg.get("theme"))
     hud = Hud(s, theme)
