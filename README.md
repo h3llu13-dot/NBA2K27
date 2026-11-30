@@ -19,8 +19,8 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 - If it still says "not found", pick the game from the **Game window** list (↻ refreshes it). The list shows every open window. Your choice is remembered.
 - If the game runs as administrator, Shot Timer shows **Restart as admin**. Without it, Windows can block the HOME key while the game has focus.
 - **END** turns the overlay on and off without opening the panel (a small ON / OFF badge shows over the game).
-- **HOME** hides or shows the full settings panel and the Xbox Macro strip **together** (one press clears both for in-game; another restores the same pair — it does not swap between the two UIs). Hiding hands focus back to the game. Drag the panel to move it.
-- The **Xbox Macro** strip stays available as a simple path (release time + ON/OFF + feeder status). Launch with `ShotTimer.exe --xbox-macro` (or `run_xbox_macro.bat` / `pythonw shot_timer.py --xbox-macro`) to start with that strip only (no black console when using `pythonw` / the bat).
+- **HOME** hides or shows the **single Macro window** (Full settings expand in-place — not a second window). Hiding hands focus back to the game. Drag the Macro to move it.
+- **Xbox Macro** is the primary UI (release time + ON/OFF + OCR + feeder). **Full settings** opens as a sheet inside the same window. Launch with `ShotTimer.exe --xbox-macro` (or `run_xbox_macro.bat` / `pythonw shot_timer.py --xbox-macro`; no black console with `pythonw` / the bat).
 
 ## Auto-Release / Xbox Macro setup (practice)
 1. Install **[ViGEmBus](https://github.com/nefarius/ViGEmBus/releases)** (required for pad auto-release).
@@ -40,8 +40,8 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 - **Auto-Release** (off by default): **offline / practice only.** At the cue, clears shoot on the ViGEm virtual pad and sends a keyboard KEYUP for **KB SHOOT**.
 - **Cue source**: **Timer** (default open-loop), **Meter** (screen-pixel green watch), or **Both** (whichever fires first). No game memory.
 - **Adaptive Learn** (off by default): when explicitly ON, nudges release only from **manual** early/late feedback (never from Auto timer/meter cues, never below 0.20s). Leave OFF until in-game ViGEm release works.
-- **OCR Learn** (off by default): after Auto-Release, captures the on-screen Early / Excellent / Late timing flash (window pixels + Windows OCR) and nudges hold. Feedback only — never the release trigger. No game memory. Tune `ocr_roi` in `shot_timer_config.json` if grades miss.
-- **Xbox Macro** strip: same pad feeder, simpler UI — detect controller, hold X, auto-release at the timer; optional OCR Learn + last grade.
+- **OCR Learn** (off by default): after Auto-Release, grades the on-screen Early / Excellent / Late flash via Windows OCR **and** flash color (yellow→Early, red→Late, green/gray→Excellent). Text ≥50%, color ≥36%, or color+text agreement. Feedback only — never the release trigger. Tune `ocr_roi` if grades miss.
+- **Xbox Macro** window: pad feeder + OCR Learn + last grade; Full settings in the same window.
 - Meter result colours: green within 15 ms, orange within 40 ms, red beyond.
 
 ## Theme editor

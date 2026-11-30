@@ -18,9 +18,8 @@ game / Xbox Remote Play sees only the virtual pad. Optional OCR Learn (off by de
 reads the on-screen timing flash after release for Adaptive-style hold nudges — never
 as the release trigger.
 
-HOME hides or shows the full settings panel and the Xbox Macro strip together
-(one press clears both for in-game; another restores them). Use --xbox-macro for
-the compact macro strip.
+HOME hides or shows the single Macro window (Full settings expand in-place).
+Use --xbox-macro to start with Macro ON.
 """
 
 import argparse
@@ -1015,6 +1014,45 @@ GRADE_NUDGE_S = {
     "slightly_late": -0.005,
     "late": -0.010,
 }
+# Learn floors: text mid-conf OK; strong/mid flash color also OK (2K uses yellow/red/gray/green).
+OCR_TEXT_LEARN_MIN = 0.50
+OCR_COLOR_LEARN_MIN = 0.36   # allows Late ~39% color when dominant
+OCR_AGREE_LEARN_MIN = 0.40   # color+text same family → learn even if either is mid
+
+
+def _grade_family(grade):
+    """Collapse slightly_* into early/late/excellent for agreement checks."""
+    if not grade:
+        return None
+    if grade in ("early", "slightly_early"):
+        return "early"
+    if grade in ("late", "slightly_late"):
+        return "late"
+    if grade == "excellent":
+        return "excellent"
+    return grade
+
+
+def fuse_timing_grade(text_hit, color_hit):
+    """Merge OCR text + flash-color votes. Returns (grade, conf, text, source).
+
+    text_hit / color_hit: (grade, conf, detail) or (None, 0, "").
+    Prefer agreement; else strong text; else strong/mid color alone.
+    """
+    tg, tc, tt = text_hit if text_hit else (None, 0.0, "")
+    cg, cc, ct = color_hit if color_hit else (None, 0.0, "")
+    if tg and cg and _grade_family(tg) == _grade_family(cg):
+        conf = min(0.95, max(tc, cc) + 0.10)
+        return tg, conf, f"{tt}+{ct}", "agree"
+    if tg and tc >= OCR_TEXT_LEARN_MIN:
+        return tg, tc, tt, "text"
+    if cg and cc >= OCR_COLOR_LEARN_MIN:
+        return cg, cc, ct, "color"
+    if tg:
+        return tg, tc, tt, "text-weak"
+    if cg:
+        return cg, cc, ct, "color-weak"
+    return None, 0.0, "", "none"
 
 
 def crop_bgr_roi(width, height, data, roi):
@@ -1048,6 +1086,59 @@ def bgr_to_bmp24(width, height, bgr):
         40, width, -height, 1, 24, 0, len(pixels), 0, 0, 0, 0,
     )
     return header + pixels
+
+
+def contrast_flash_bgr(width, height, bgr):
+    """Force bright flash pixels to white on black — helps WinRT read 2K timing text."""
+    out = bytearray(len(bgr))
+    for i in range(0, len(bgr), 3):
+        b, g, r = bgr[i] & 0xFF, bgr[i + 1] & 0xFF, bgr[i + 2] & 0xFF
+        if max(r, g, b) >= 155:
+            out[i:i + 3] = b"\xff\xff\xff"
+        else:
+            out[i:i + 3] = b"\x00\x00\x00"
+    return bytes(out)
+
+
+def upscale2_bgr(width, height, bgr):
+    """Nearest-neighbor 2× upscale (no Pillow) so OCR sees larger glyphs."""
+    ow, oh = width * 2, height * 2
+    out = bytearray(ow * oh * 3)
+    row = width * 3
+    for y in range(height):
+        for x in range(width):
+            i = y * row + x * 3
+            pix = bgr[i:i + 3]
+            for dy in (0, 1):
+                base = ((y * 2 + dy) * ow + x * 2) * 3
+                out[base:base + 3] = pix
+                out[base + 3:base + 6] = pix
+    return ow, oh, bytes(out)
+
+
+def ocr_timing_text(width, height, bgr):
+    """Run WinRT OCR on raw + contrast/upscaled variants; return best (text, grade, conf)."""
+    if not _winrt_ocr_available() or width < 8 or height < 8:
+        return "", None, 0.0
+    variants = [(width, height, bgr)]
+    try:
+        variants.append((width, height, contrast_flash_bgr(width, height, bgr)))
+        uw, uh, ub = upscale2_bgr(width, height, contrast_flash_bgr(width, height, bgr))
+        variants.append((uw, uh, ub))
+    except Exception:
+        pass
+    best_text, best_grade, best_conf = "", None, 0.0
+    for w, h, pix in variants:
+        try:
+            text = winrt_ocr_bmp_sync(bgr_to_bmp24(w, h, pix))
+        except Exception:
+            continue
+        grade, conf = parse_timing_grade(text)
+        if grade and conf > best_conf:
+            best_text, best_grade, best_conf = text, grade, conf
+            if conf >= 0.80:
+                break
+    return best_text, best_grade, best_conf
 
 
 def parse_timing_grade(text):
@@ -1084,15 +1175,16 @@ def parse_timing_grade(text):
     return None, 0.0
 
 
-def color_grade_fallback(width, height, bgr):
-    """Cheap hue vote when OCR text is empty — display hint only, never Learn.
+def color_grade_flash(width, height, bgr):
+    """Map 2K timing-flash colors → grade. Returns (grade, conf, color_name) or (None,0,'').
 
-    Cap confidence below the Learn threshold so false Late/Early cannot move the dial.
+    Yellow/gold → Early, red/orange → Late, green → Excellent, gray/silver → Excellent.
+    Confidence = dominance share of bright flash pixels (mid ~0.36–0.50 is learnable).
     """
     if width < 8 or height < 8 or not bgr:
-        return None, 0.0
+        return None, 0.0, ""
     step = max(1, min(width, height) // 40)
-    early = late = excellent = total = 0
+    early = late = slightly_late = excellent = total = 0
     row = width * 3
     for y in range(0, height, step):
         off = y * row
@@ -1102,29 +1194,50 @@ def color_grade_fallback(width, height, bgr):
                 continue
             b, g, r = bgr[i] & 0xFF, bgr[i + 1] & 0xFF, bgr[i + 2] & 0xFF
             bright = max(r, g, b)
-            if bright < 140:
+            if bright < 130:
                 continue
             total += 1
-            # Yellow / gold flash → early family.
-            if r >= 170 and g >= 120 and b <= 110 and r >= b + 40:
+            chroma = max(abs(r - g), abs(g - b), abs(r - b))
+            # Gray / silver / white flash → Excellent family.
+            if chroma <= 28 and bright >= 150:
+                excellent += 1
+            # Green → Excellent.
+            elif g >= 145 and g >= r + 15 and g >= b + 15:
+                excellent += 1
+            # Yellow / gold → Early.
+            elif r >= 160 and g >= 130 and b <= 120 and (r + g) >= b * 2 + 40:
                 early += 1
-            # Red / coral → late family.
-            elif r >= 170 and g <= 120 and b <= 120 and r >= g + 40:
+            # Orange → Slightly late.
+            elif r >= 170 and 90 <= g <= 160 and b <= 100 and r >= g + 25:
+                slightly_late += 1
+            # Red / coral → Late.
+            elif r >= 160 and g <= 110 and b <= 110 and r >= g + 40:
                 late += 1
-            # Green / white-green → excellent.
-            elif g >= 150 and g >= r + 10 and g >= b + 10:
-                excellent += 1
-            elif bright >= 220 and abs(r - g) < 25 and abs(g - b) < 25:
-                excellent += 1
-    if total < 12:
-        return None, 0.0
-    scores = {"early": early, "late": late, "excellent": excellent}
+            else:
+                total -= 1  # not a timing-flash pixel
+                continue
+    if total < 10:
+        return None, 0.0, ""
+    scores = {
+        "early": early,
+        "late": late,
+        "slightly_late": slightly_late,
+        "excellent": excellent,
+    }
     grade = max(scores, key=scores.get)
-    if scores[grade] < max(8, total * 0.18):
-        return None, 0.0
-    # Keep under Learn floor (0.70) — color is UI hint only.
-    conf = min(0.45, 0.30 + scores[grade] / max(total, 1) * 0.20)
-    return grade, conf
+    votes = scores[grade]
+    if votes < max(6, total * 0.22):
+        return None, 0.0, ""
+    share = votes / max(total, 1)
+    # Mid dominance (~0.35–0.45) → ~0.38–0.50 conf so Late ~39% can Learn.
+    conf = min(0.88, 0.28 + share * 0.70)
+    color_name = {
+        "early": "yellow",
+        "late": "red",
+        "slightly_late": "orange",
+        "excellent": "green/gray",
+    }.get(grade, grade)
+    return grade, conf, color_name
 
 
 def _winrt_ocr_available():
@@ -1209,10 +1322,11 @@ class TimingFlashOCR:
             if not want or events is None:
                 time.sleep(0.05)
                 continue
-            # Flash usually appears shortly after release — poll a short window.
-            time.sleep(0.07)
-            best = (None, 0.0, "")
-            deadline = time.perf_counter() + 0.95
+            # Flash appears after release — poll text + yellow/red/gray/green color.
+            time.sleep(0.10)
+            best_text = (None, 0.0, "")
+            best_color = (None, 0.0, "")
+            deadline = time.perf_counter() + 1.25
             while time.perf_counter() < deadline:
                 with self._lock:
                     if not self._want or self._gen != gen:
@@ -1221,65 +1335,68 @@ class TimingFlashOCR:
                     roi = list(self._roi)
                 if not hwnd:
                     self.detail = "ocr: no game window"
-                    time.sleep(0.08)
+                    time.sleep(0.07)
                     continue
                 cap = capture_client_bgr(hwnd)
                 if not cap:
                     self.detail = "ocr: capture failed"
-                    time.sleep(0.08)
+                    time.sleep(0.07)
                     continue
                 width, height, data = cap
                 cw, ch, crop = crop_bgr_roi(width, height, data, roi)
                 if cw < 16 or ch < 12:
                     self.detail = "ocr: ROI too small"
-                    time.sleep(0.08)
+                    time.sleep(0.07)
                     continue
-                text = ""
-                grade, conf = None, 0.0
+                # Always sample flash color (yellow/red/gray/green).
+                c_grade, c_conf, c_name = color_grade_flash(cw, ch, crop)
+                if c_grade and c_conf > best_color[1]:
+                    best_color = (c_grade, c_conf, f"(color:{c_name})")
+                    debug_log(
+                        f"ocr color {GRADE_LABELS.get(c_grade, c_grade)} "
+                        f"{c_conf:.0%} hue={c_name}"
+                    )
+                text, grade, conf = "", None, 0.0
                 if self.backend == "winrt":
                     try:
-                        bmp = bgr_to_bmp24(cw, ch, crop)
-                        text = winrt_ocr_bmp_sync(bmp)
-                        grade, conf = parse_timing_grade(text)
+                        text, grade, conf = ocr_timing_text(cw, ch, crop)
                     except Exception as exc:
-                        text = ""
-                        grade, conf = None, 0.0
+                        text, grade, conf = "", None, 0.0
                         self.detail = f"ocr error: {type(exc).__name__}"
                         debug_log(self.detail)
-                # Color is a last-resort UI hint only — never overrides OCR text,
-                # and never reaches Learn confidence (see color_grade_fallback cap).
-                if grade is None:
-                    c_grade, c_conf = color_grade_fallback(cw, ch, crop)
-                    if c_grade and c_conf > conf:
-                        grade, conf, text = c_grade, c_conf, f"(color:{c_grade})"
-                # Prefer real OCR text over a prior color-only best.
-                better = False
-                if grade and conf > best[1]:
-                    better = True
-                elif grade and best[0] and str(best[2]).startswith("(color:") and not str(text).startswith("(color:"):
-                    better = True
-                if better:
-                    best = (grade, conf, text)
+                if grade is not None and text and conf > best_text[1]:
+                    best_text = (grade, conf, text)
                     self.detail = (
                         f"ocr {GRADE_LABELS.get(grade, grade)} "
                         f"{conf:.0%} text={text!r}"
                     )
                     debug_log(self.detail)
-                    # Accept when OCR text is confident enough (not color).
-                    if conf >= 0.70 and not str(text).startswith("(color:"):
+                    if conf >= 0.80 and best_color[0] and _grade_family(grade) == _grade_family(best_color[0]):
                         break
-                else:
-                    self.detail = f"ocr scanning… text={text!r}"
-                time.sleep(0.09)
+                    if conf >= 0.90:
+                        break
+                elif not grade:
+                    if best_color[0]:
+                        self.detail = (
+                            f"ocr {GRADE_LABELS.get(best_color[0], best_color[0])} "
+                            f"{best_color[1]:.0%} {best_color[2]} (color)"
+                        )
+                    else:
+                        self.detail = f"ocr scanning… text={text!r}"
+                time.sleep(0.07)
             with self._lock:
                 still = self._want and self._gen == gen
                 self._want = False
-            grade, conf, text = best
+            grade, conf, text, src = fuse_timing_grade(best_text, best_color)
             if still and grade:
                 self.last_grade = grade
                 self.last_label = GRADE_LABELS.get(grade, grade)
                 self.last_conf = conf
                 self.last_text = text
+                self.detail = (
+                    f"ocr {self.last_label} {conf:.0%} via {src} text={text!r}"
+                )
+                debug_log(self.detail)
                 try:
                     events.put(("ocr_grade", (grade, conf, text)))
                 except Exception:
@@ -1346,7 +1463,9 @@ class AdaptiveLearner:
 
         Early / Slightly early → hold LONGER (+ms). Late / Slightly late → SHORTER (−ms).
         Excellent → no change. Caps ±10 ms/shot, floor 0.20s.
-        Ignores color-only guesses (they were falsely Late and dragged the dial down).
+
+        Learn sources: OCR text (≥50%), flash color alone (≥36%, yellow/red/gray/green),
+        or color+text agreement (≥40%).
         """
         if not getattr(settings, "ocr_learn", False):
             return False
@@ -1354,23 +1473,32 @@ class AdaptiveLearner:
             self.note = "ocr learn: no grade"
             return False
         raw = (text or "").strip()
-        if raw.startswith("(color:"):
-            self.note = (
-                f"ocr learn: skip color-only {GRADE_LABELS.get(grade, grade)} "
-                f"({confidence:.0%}) — need OCR text"
-            )
-            debug_log(self.note)
-            return False
-        if confidence < 0.70:
+        is_color = raw.startswith("(color:")
+        is_agree = "+(color:" in raw or (not is_color and "(color:" in raw)
+        if is_agree:
+            need = OCR_AGREE_LEARN_MIN
+            kind = "agree"
+        elif is_color:
+            need = OCR_COLOR_LEARN_MIN
+            kind = "color"
+        else:
+            need = OCR_TEXT_LEARN_MIN
+            kind = "text"
+            if not raw:
+                self.note = "ocr learn: empty text — no change"
+                debug_log(self.note)
+                return False
+        if confidence < need:
             self.note = (
                 f"ocr learn: low conf {confidence:.0%} "
-                f"({GRADE_LABELS.get(grade, grade)}) — no change"
+                f"({GRADE_LABELS.get(grade, grade)} {kind}) — need ≥{need:.0%}"
             )
+            debug_log(self.note)
             return False
         step = float(GRADE_NUDGE_S[grade])
         label = GRADE_LABELS.get(grade, grade)
         if abs(step) < 0.001:
-            self.note = f"ocr: {label} ({confidence:.0%}) — no change"
+            self.note = f"ocr: {label} ({confidence:.0%} {kind}) — no change"
             debug_log(self.note)
             return False
         step = max(-0.010, min(0.010, step))
@@ -1383,7 +1511,7 @@ class AdaptiveLearner:
         self.shots += 1
         self.note = (
             f"ocr learn #{self.shots}: {old:.3f}→{settings.release:.3f}s "
-            f"({label} {confidence:.0%} nudge {step * 1000:+.0f} ms)"
+            f"({label} {confidence:.0%} {kind} nudge {step * 1000:+.0f} ms)"
         )
         debug_log(self.note)
         return True
@@ -2079,35 +2207,50 @@ def dot(color):
 
 
 class Panel(QWidget):
-    def __init__(self, cfg, s, hud, theme):
-        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
-        self.setAttribute(Qt.WA_TranslucentBackground)
+    def __init__(self, cfg, s, hud, theme, parent=None, embedded=False):
+        self.embedded = bool(embedded)
+        if self.embedded:
+            super().__init__(parent)
+        else:
+            super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+            self.setAttribute(Qt.WA_TranslucentBackground)
         self.cfg, self.s, self.hud, self.t = cfg, s, hud, theme
         self.game = None
         self.dragged = False
         self._drag = None
 
         card = QFrame(self, objectName="card")
-        card.setGraphicsEffect(QGraphicsDropShadowEffect(card, blurRadius=40, offset=QPoint(0, 10),
-                                                         color=QColor(0, 0, 0, 160)))
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(20, 14, 20, 26)
+        if self.embedded:
+            # Sheet inside Macro — no second top-level chrome / shadow.
+            outer.setContentsMargins(0, 8, 0, 0)
+            card.setFixedWidth(360)
+        else:
+            card.setGraphicsEffect(QGraphicsDropShadowEffect(
+                card, blurRadius=40, offset=QPoint(0, 10), color=QColor(0, 0, 0, 160)))
+            outer.setContentsMargins(20, 14, 20, 26)
+            card.setFixedWidth(440)
         outer.addWidget(card)
         outer.setSizeConstraint(QLayout.SetFixedSize)   # panel always hugs the visible tab
-        card.setFixedWidth(440)
         v = QVBoxLayout(card)
-        v.setContentsMargins(20, 16, 20, 16)
+        v.setContentsMargins(16 if self.embedded else 20, 14 if self.embedded else 16,
+                             16 if self.embedded else 20, 14 if self.embedded else 16)
         v.setSpacing(10)
 
         # header
         hdr = QHBoxLayout()
-        hdr.addWidget(QLabel("SHOT TIMER", objectName="title"))
+        hdr.addWidget(QLabel("SETTINGS" if self.embedded else "SHOT TIMER", objectName="title"))
         hdr.addStretch()
         self.pad_lbl = QLabel(objectName="status")
         hdr.addWidget(self.pad_lbl)
-        x = QPushButton("✕", objectName="close", clicked=QApplication.quit)
-        x.setToolTip("Quit")
-        hdr.addWidget(x)
+        if self.embedded:
+            done = QPushButton("Done", objectName="pill", clicked=self._collapse_embedded)
+            done.setToolTip("Hide Full settings (stay in Macro)")
+            hdr.addWidget(done)
+        else:
+            x = QPushButton("✕", objectName="close", clicked=QApplication.quit)
+            x.setToolTip("Quit")
+            hdr.addWidget(x)
         v.addLayout(hdr)
 
         # tabs
@@ -2126,8 +2269,9 @@ class Panel(QWidget):
             v.addWidget(pg)
         self.tab = 0
         self.tab_group.idClicked.connect(self.set_tab)
-        v.addWidget(QLabel("HOME  panel / macro   ·   END  overlay on / off   ·   drag to move",
-                           objectName="hint", alignment=Qt.AlignCenter))
+        hint = ("END  overlay on / off   ·   drag Macro to move" if self.embedded
+                else "HOME  panel / macro   ·   END  overlay on / off   ·   drag to move")
+        v.addWidget(QLabel(hint, objectName="hint", alignment=Qt.AlignCenter))
 
         self.sync_enabled()
         self.refresh_windows()
@@ -2135,6 +2279,11 @@ class Panel(QWidget):
         self.set_pad(None)
         self.apply_theme()
         self.set_tab(0)
+
+    def _collapse_embedded(self):
+        macro = getattr(self, "macro", None)
+        if macro is not None and hasattr(macro, "set_full_open"):
+            macro.set_full_open(False)
 
     # ---------------------------------------------------------------- timer tab
     def _timer_page(self):
@@ -2729,11 +2878,19 @@ class Panel(QWidget):
             self.move_to_game()
 
     def move_to_game(self):
+        if self.embedded:
+            return
         if self.game:
             x, y, _, _ = self.game["rect"]
             self.move(x + 24, y + 24)
 
     def toggle(self):
+        """Legacy standalone Panel toggle. Embedded mode is driven by Macro sheet."""
+        if self.embedded:
+            macro = getattr(self, "macro", None)
+            if macro is not None and hasattr(macro, "set_full_open"):
+                macro.set_full_open(not getattr(macro, "full_open", False))
+            return
         if self.isVisible():
             self.hide()
             self.hud.set_demo(False)
@@ -2747,47 +2904,61 @@ class Panel(QWidget):
             self.raise_()
             self.activateWindow()
 
-    # dragging
+    # dragging (standalone Panel only — Macro owns drag when embedded)
     def mousePressEvent(self, e):
+        if self.embedded:
+            e.ignore()
+            return
         self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, e):
+        if self.embedded:
+            e.ignore()
+            return
         if self._drag is not None:
             self.dragged = True
             self.move(e.globalPosition().toPoint() - self._drag)
 
     def mouseReleaseEvent(self, e):
+        if self.embedded:
+            e.ignore()
+            return
         self._drag = None
 
 
-# --------------------------------------------------------------------------- Xbox Macro (standalone simple path)
+# --------------------------------------------------------------------------- Xbox Macro (single app window)
 class XboxMacroBar(QWidget):
-    """Compact strip: release time + Xbox Macro ON/OFF + feeder status. Not the full menu."""
+    """Single Macro window: release + ON/OFF + OCR; Full settings expand in-place."""
 
     def __init__(self, cfg, s, theme, panel=None):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.cfg, self.s, self.t, self.panel = cfg, s, theme, panel
         self._drag = None
+        self.full_open = False
 
-        card = QFrame(self, objectName="card")
-        card.setGraphicsEffect(QGraphicsDropShadowEffect(card, blurRadius=28, offset=QPoint(0, 8),
-                                                         color=QColor(0, 0, 0, 150)))
+        self.card = QFrame(self, objectName="card")
+        self.card.setGraphicsEffect(QGraphicsDropShadowEffect(
+            self.card, blurRadius=28, offset=QPoint(0, 8), color=QColor(0, 0, 0, 150)))
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 10, 14, 18)
-        outer.addWidget(card)
+        outer.addWidget(self.card)
         outer.setSizeConstraint(QLayout.SetFixedSize)
-        card.setFixedWidth(360)
-        v = QVBoxLayout(card)
+        self.card.setFixedWidth(360)
+        v = QVBoxLayout(self.card)
         v.setContentsMargins(16, 14, 16, 14)
         v.setSpacing(8)
 
         hdr = QHBoxLayout()
         hdr.addWidget(QLabel("XBOX MACRO", objectName="title"))
         hdr.addStretch()
-        more = QPushButton("Full settings", objectName="pill", clicked=self.open_full)
-        more.setToolTip("HOME hides/shows this strip and the full panel together")
-        hdr.addWidget(more)
+        self.full_btn = QPushButton("Full settings", objectName="pill", checkable=True)
+        self.full_btn.setToolTip("Expand Full settings in this window (HOME hides the whole Macro)")
+        self.full_btn.toggled.connect(self.set_full_open)
+        hdr.addWidget(self.full_btn)
+        quit_btn = QPushButton("✕", objectName="close", clicked=QApplication.quit)
+        quit_btn.setToolTip("Quit")
+        hdr.addWidget(quit_btn)
         v.addLayout(hdr)
 
         v.addWidget(QLabel("OFFLINE / PRACTICE ONLY", objectName="cap"))
@@ -2839,14 +3010,38 @@ class XboxMacroBar(QWidget):
                            "HidHide ON + disable Steam Input for NBA 2K27 if shot stays held.",
                            objectName="hint", alignment=Qt.AlignCenter))
 
+        # Embedded Full settings sheet (same window — never a second top-level).
+        self.settings_sheet = QWidget()
+        self.settings_sheet.hide()
+        sheet_l = QVBoxLayout(self.settings_sheet)
+        sheet_l.setContentsMargins(0, 4, 0, 0)
+        sheet_l.setSpacing(0)
+        v.addWidget(self.settings_sheet)
+
         self.apply_theme()
         self.sync()
+
+    def attach_panel(self, panel):
+        """Host Full settings inside this Macro window."""
+        self.panel = panel
+        panel.macro = self
+        lay = self.settings_sheet.layout()
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+        lay.addWidget(panel)
+        panel.hide()
+        self.set_full_open(False)
 
     def set_last(self, html):
         self.last.setText(html or "Last: —")
 
     def apply_theme(self):
         self.setStyleSheet(build_qss(self.t))
+        if self.panel is not None:
+            self.panel.apply_theme()
 
     def sync(self):
         self.big.show_seconds(self.s.target_s)
@@ -2957,16 +3152,31 @@ class XboxMacroBar(QWidget):
     def nudge(self, d):
         apply_release_seconds(self, round(min(2.0, max(0.05, self.s.release + d)), 3))
 
-    def open_full(self):
-        if self.panel is not None and not self.panel.isVisible():
-            self.panel.toggle()
+    def set_full_open(self, on):
+        """Expand / collapse Full settings sheet inside this Macro window."""
+        on = bool(on)
+        self.full_open = on
+        self.full_btn.blockSignals(True)
+        self.full_btn.setChecked(on)
+        self.full_btn.setText("Hide settings" if on else "Full settings")
+        self.full_btn.blockSignals(False)
+        self.settings_sheet.setVisible(on)
+        if self.panel is not None:
+            self.panel.setVisible(on)
+            if on:
+                self.panel.refresh_windows()
+                self.panel.hud.set_demo(self.panel.tab == 1)
+            else:
+                self.panel.hud.set_demo(False)
+        self.adjustSize()
 
-    def place_near_panel(self):
+    def open_full(self):
+        self.set_full_open(True)
+
+    def place_near_game(self):
         if self.panel is not None and self.panel.game:
             x, y, _, _ = self.panel.game["rect"]
             self.move(x + 24, y + 120)
-        elif self.panel is not None and self.panel.isVisible():
-            self.move(self.panel.x(), self.panel.y() + self.panel.height() + 8)
 
     def mousePressEvent(self, e):
         self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -2983,7 +3193,7 @@ class XboxMacroBar(QWidget):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Shot Timer HUD for NBA 2K27")
     p.add_argument("--xbox-macro", action="store_true",
-                   help="Start with the compact Xbox Macro strip (HOME hides/shows strip + panel together)")
+                   help="Start with Xbox Macro ON (single Macro window; Full settings expand in-place)")
     return p.parse_args(argv)
 
 
@@ -2999,43 +3209,28 @@ def main(argv=None):
     s = Settings(cfg)
     theme = clean_theme(cfg.get("theme"))
     hud = Hud(s, theme)
-    panel = Panel(cfg, s, hud, theme)
-    macro = XboxMacroBar(cfg, s, theme, panel)
-    panel.macro = macro  # keep big release editors in sync
+    # One top-level Macro window; Full settings are an embedded sheet (not a second window).
+    macro = XboxMacroBar(cfg, s, theme, panel=None)
+    panel = Panel(cfg, s, hud, theme, parent=macro.settings_sheet, embedded=True)
+    macro.attach_panel(panel)
     timer = Timer(s)
-    # Last visible pair before HOME hid everything — restore together (never swap).
-    chrome = {"panel": not args.xbox_macro, "macro": True}
 
     def hide_settings_chrome():
-        chrome["panel"] = panel.isVisible()
-        chrome["macro"] = macro.isVisible()
-        if panel.isVisible():
-            panel.hide()
-            panel.hud.set_demo(False)
         if macro.isVisible():
             macro.hide()
+            hud.set_demo(False)
         if IS_WIN and panel.game:
             user32.SetForegroundWindow(panel.game["hwnd"])
 
     def show_settings_chrome():
-        want_panel = chrome["panel"]
-        want_macro = chrome["macro"]
-        if not want_panel and not want_macro:
-            want_panel, want_macro = True, True
-        if want_panel:
-            panel.refresh_windows()
-            panel.move_to_game()
-            panel.show()
-            panel.hud.set_demo(panel.tab == 1)
-            panel.raise_()
-        if want_macro:
-            macro.place_near_panel()
-            macro.show()
-            macro.raise_()
+        panel.refresh_windows()
+        macro.place_near_game()
+        macro.show()
+        macro.raise_()
 
     def toggle_settings_chrome():
-        """HOME: hide both UIs for in-game, or restore the same pair together."""
-        if panel.isVisible() or macro.isVisible():
+        """HOME: hide/show the single Macro window."""
+        if macro.isVisible():
             hide_settings_chrome()
         else:
             show_settings_chrome()
@@ -3093,17 +3288,8 @@ def main(argv=None):
     QTimer(app, interval=1000, timeout=refresh_macro).start()
     hud.show()
     macro.show()
-    if args.xbox_macro:
-        panel.hide()
-    else:
-        panel.show()
-    chrome["panel"] = panel.isVisible()
-    chrome["macro"] = macro.isVisible()
     panel.track()
-    # Park the macro strip near the panel / top-left of the game once we know the rect.
-    def place_macro():
-        macro.place_near_panel()
-    QTimer.singleShot(200, place_macro)
+    QTimer.singleShot(200, macro.place_near_game)
     if PREVIEW:
         return preview(app, panel, hud, macro)
     timer.start()
