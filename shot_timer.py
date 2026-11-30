@@ -1006,13 +1006,14 @@ GRADE_LABELS = {
     "slightly_late": "Slightly late",
     "late": "Late",
 }
-# Synthetic hold error (seconds) for Learn: early → need longer hold (negative err).
-GRADE_ERR_S = {
-    "early": -0.040,
-    "slightly_early": -0.018,
+# Direct hold nudge (seconds) from OCR grade. Early → LONGER hold; Late → SHORTER.
+# Do not route through (actual−target) err / −err — that double-negation inverted the dial.
+GRADE_NUDGE_S = {
+    "early": 0.010,
+    "slightly_early": 0.005,
     "excellent": 0.0,
-    "slightly_late": 0.018,
-    "late": 0.040,
+    "slightly_late": -0.005,
+    "late": -0.010,
 }
 
 
@@ -1061,19 +1062,21 @@ def parse_timing_grade(text):
          .replace("exceilent", "excellent").replace("excell ent", "excellent")
          .replace("sljghtly", "slightly").replace("slightiy", "slightly")
          .replace("1ate", "late").replace("Iate", "late"))
+    compact = t.replace(" ", "")
     if "slightly" in t and "early" in t:
         return "slightly_early", 0.88
     if "slightly" in t and "late" in t:
         return "slightly_late", 0.88
-    if "excellent" in t or "perfect" in t:
-        return "excellent", 0.92
+    # Partial "Excell" / "Excellel" from WinRT still counts as Excellent.
+    if "excellent" in t or "perfect" in t or compact.startswith("excell"):
+        return "excellent", 0.92 if "excellent" in compact or "perfect" in compact else 0.80
     if re.search(r"\bearly\b", t):
         return "early", 0.82
     if re.search(r"\blate\b", t):
         return "late", 0.82
     # Loose contains as last resort (lower confidence).
-    if "excellent" in t.replace(" ", ""):
-        return "excellent", 0.70
+    if "excell" in compact:
+        return "excellent", 0.75
     if "early" in t:
         return "early", 0.62
     if "late" in t:
@@ -1082,7 +1085,10 @@ def parse_timing_grade(text):
 
 
 def color_grade_fallback(width, height, bgr):
-    """Cheap hue vote when OCR text is empty — still screen pixels only."""
+    """Cheap hue vote when OCR text is empty — display hint only, never Learn.
+
+    Cap confidence below the Learn threshold so false Late/Early cannot move the dial.
+    """
     if width < 8 or height < 8 or not bgr:
         return None, 0.0
     step = max(1, min(width, height) // 40)
@@ -1116,7 +1122,8 @@ def color_grade_fallback(width, height, bgr):
     grade = max(scores, key=scores.get)
     if scores[grade] < max(8, total * 0.18):
         return None, 0.0
-    conf = min(0.58, 0.35 + scores[grade] / max(total, 1) * 0.35)
+    # Keep under Learn floor (0.70) — color is UI hint only.
+    conf = min(0.45, 0.30 + scores[grade] / max(total, 1) * 0.20)
     return grade, conf
 
 
@@ -1239,19 +1246,27 @@ class TimingFlashOCR:
                         grade, conf = None, 0.0
                         self.detail = f"ocr error: {type(exc).__name__}"
                         debug_log(self.detail)
+                # Color is a last-resort UI hint only — never overrides OCR text,
+                # and never reaches Learn confidence (see color_grade_fallback cap).
                 if grade is None:
                     c_grade, c_conf = color_grade_fallback(cw, ch, crop)
                     if c_grade and c_conf > conf:
-                        grade, conf, text = c_grade, c_conf, text or f"(color:{c_grade})"
+                        grade, conf, text = c_grade, c_conf, f"(color:{c_grade})"
+                # Prefer real OCR text over a prior color-only best.
+                better = False
                 if grade and conf > best[1]:
+                    better = True
+                elif grade and best[0] and str(best[2]).startswith("(color:") and not str(text).startswith("(color:"):
+                    better = True
+                if better:
                     best = (grade, conf, text)
                     self.detail = (
                         f"ocr {GRADE_LABELS.get(grade, grade)} "
                         f"{conf:.0%} text={text!r}"
                     )
                     debug_log(self.detail)
-                    # Accept early when confident enough.
-                    if conf >= 0.70:
+                    # Accept when OCR text is confident enough (not color).
+                    if conf >= 0.70 and not str(text).startswith("(color:"):
                         break
                 else:
                     self.detail = f"ocr scanning… text={text!r}"
@@ -1326,29 +1341,39 @@ class AdaptiveLearner:
             return False
         return self._apply_step(settings, cfg, actual_s - settings.target_s, source)
 
-    def observe_grade(self, settings, cfg, grade, confidence=0.0):
-        """Nudge from OCR timing flash. Requires OCR Learn ON. Never the release trigger."""
+    def observe_grade(self, settings, cfg, grade, confidence=0.0, text=""):
+        """Nudge from OCR timing flash. Requires OCR Learn ON. Never the release trigger.
+
+        Early / Slightly early → hold LONGER (+ms). Late / Slightly late → SHORTER (−ms).
+        Excellent → no change. Caps ±10 ms/shot, floor 0.20s.
+        Ignores color-only guesses (they were falsely Late and dragged the dial down).
+        """
         if not getattr(settings, "ocr_learn", False):
             return False
-        if not grade or grade not in GRADE_ERR_S:
+        if not grade or grade not in GRADE_NUDGE_S:
             self.note = "ocr learn: no grade"
             return False
-        if confidence < 0.50:
+        raw = (text or "").strip()
+        if raw.startswith("(color:"):
+            self.note = (
+                f"ocr learn: skip color-only {GRADE_LABELS.get(grade, grade)} "
+                f"({confidence:.0%}) — need OCR text"
+            )
+            debug_log(self.note)
+            return False
+        if confidence < 0.70:
             self.note = (
                 f"ocr learn: low conf {confidence:.0%} "
                 f"({GRADE_LABELS.get(grade, grade)}) — no change"
             )
             return False
-        err = GRADE_ERR_S[grade]
+        step = float(GRADE_NUDGE_S[grade])
         label = GRADE_LABELS.get(grade, grade)
-        if abs(err) < 0.008:
+        if abs(step) < 0.001:
             self.note = f"ocr: {label} ({confidence:.0%}) — no change"
             debug_log(self.note)
             return False
-        # Slightly softer than manual HUD learn so noisy OCR cannot bounce the dial.
-        step = max(-0.010, min(0.010, -err * 0.28))
-        if abs(step) < 0.001:
-            return False
+        step = max(-0.010, min(0.010, step))
         old = settings.release
         settings.release = round(min(2.0, max(0.20, settings.release + step)), 3)
         settings.archetype = "custom"
@@ -1358,7 +1383,7 @@ class AdaptiveLearner:
         self.shots += 1
         self.note = (
             f"ocr learn #{self.shots}: {old:.3f}→{settings.release:.3f}s "
-            f"({label} {confidence:.0%})"
+            f"({label} {confidence:.0%} nudge {step * 1000:+.0f} ms)"
         )
         debug_log(self.note)
         return True
@@ -2621,7 +2646,7 @@ class Panel(QWidget):
                 f"{dot(WARN)} OCR: no grade — tune ROI / borderless resolution"
                 + (f" ({text})" if text else "")
             )
-        changed = LEARNER.observe_grade(self.s, self.cfg, grade, confidence)
+        changed = LEARNER.observe_grade(self.s, self.cfg, grade, confidence, text=text)
         if changed:
             save_config(self.cfg)
             self.show_value()
