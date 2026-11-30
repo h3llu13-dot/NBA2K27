@@ -138,8 +138,8 @@ DEFAULT_CONFIG = {
     "adaptive_learn": False,   # nudge release from HUD early/late (+ meter vs timer when Both)
     # OCR Learn: after Auto-Release, read on-screen Early/Excellent/Late flash (feedback only — never the cue).
     "ocr_learn": False,        # OFF until proven; capture + Learn nudge from timing-flash OCR
-    # Center flash band (tall enough for 2K Early/Late glyphs; BitBlt+color grade the hue).
-    "ocr_roi": [0.24, 0.12, 0.76, 0.50],
+    # Post-shot TIMING panel (center): reads EXCELLENT / EARLY / LATE text for Learn ±5.
+    "ocr_roi": [0.30, 0.28, 0.70, 0.55],
     # Extra hold for run / step-jump / contested: open-loop standing timing is too short for those anims.
     "motion_extra_ms": 140,    # added to cue when left stick engaged during the hold
     "contested_hold": False,   # when ON, always add motion_extra_ms (guarded standing / no stick)
@@ -194,13 +194,15 @@ def load_config():
     return cfg
 
 
-# Prior ROIs that missed the flash band or starved WinRT — auto-migrate to default.
+# Prior ROIs that missed the TIMING panel — auto-migrate to default.
 _LEGACY_OCR_ROIS = {
     (0.18, 0.2, 0.82, 0.55),
     (0.18, 0.20, 0.82, 0.55),
     (0.25, 0.14, 0.75, 0.44),
     (0.3, 0.18, 0.7, 0.4),
     (0.30, 0.18, 0.70, 0.40),
+    (0.24, 0.12, 0.76, 0.5),
+    (0.24, 0.12, 0.76, 0.50),
 }
 
 
@@ -1171,12 +1173,17 @@ def upscale2_bgr(width, height, bgr):
 
 
 def ocr_timing_text(width, height, bgr):
-    """Run WinRT OCR on raw + contrast/upscaled variants; return best (text, grade, conf)."""
+    """WinRT OCR for TIMING panel text. Contrast first (fast), then raw/upscale."""
     if not _winrt_ocr_available() or width < 8 or height < 8:
         return "", None, 0.0
-    variants = [(width, height, bgr)]
+    variants = []
     try:
+        # Bright TIMING glyphs on dark panel — contrast helps WinRT most.
         variants.append((width, height, contrast_flash_bgr(width, height, bgr)))
+    except Exception:
+        pass
+    variants.append((width, height, bgr))
+    try:
         uw, uh, ub = upscale2_bgr(width, height, contrast_flash_bgr(width, height, bgr))
         variants.append((uw, uh, ub))
     except Exception:
@@ -1190,39 +1197,49 @@ def ocr_timing_text(width, height, bgr):
         grade, conf = parse_timing_grade(text)
         if grade and conf > best_conf:
             best_text, best_grade, best_conf = text, grade, conf
+            if conf >= 0.70:
+                return best_text, best_grade, best_conf
         elif text and not best_text:
             best_text = text
     return best_text, best_grade, best_conf
 
 
 def parse_timing_grade(text):
-    """Map OCR text → (grade_key, confidence) or (None, 0)."""
+    """Map TIMING-panel OCR text → (grade_key, confidence) or (None, 0).
+
+    Prefers post-shot HUD words: EXCELLENT / EARLY / LATE (ignores the TIMING label).
+    """
     if not text:
         return None, 0.0
     raw = text.strip()
     t = re.sub(r"[^a-z ]+", " ", raw.lower())
     t = re.sub(r"\s+", " ", t).strip()
-    # Common OCR slips on 2K flash fonts.
+    # Drop the HUD chrome word so it does not confuse grade matching.
+    t = re.sub(r"\btimings?\b", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    compact = t.replace(" ", "")
+    # Common OCR slips on 2K TIMING fonts.
     t = (t.replace("earlh", "early").replace("excelent", "excellent")
          .replace("exceilent", "excellent").replace("excell ent", "excellent")
          .replace("sljghtly", "slightly").replace("slightiy", "slightly")
-         .replace("1ate", "late").replace("Iate", "late"))
+         .replace("1ate", "late").replace("iate", "late"))
+    compact = t.replace(" ", "")
     if "slightly" in t and "early" in t:
         return "slightly_early", 0.88
     if "slightly" in t and "late" in t:
         return "slightly_late", 0.88
-    if "excellent" in t or "perfect" in t:
+    if "excellent" in t or "perfect" in t or compact.startswith("excell"):
         return "excellent", 0.92
-    if re.search(r"\bearly\b", t):
-        return "early", 0.82
-    if re.search(r"\blate\b", t):
-        return "late", 0.82
-    # Loose contains as last resort (lower confidence).
-    if "excellent" in t.replace(" ", ""):
-        return "excellent", 0.70
-    if "early" in t:
+    if re.search(r"\bearly\b", t) or compact.startswith("earl"):
+        return "early", 0.85
+    if re.search(r"\blate\b", t) or compact.endswith("late") or compact == "late":
+        return "late", 0.85
+    # Loose contains (still learnable).
+    if "excell" in compact:
+        return "excellent", 0.75
+    if "early" in compact or "earl" in compact:
         return "early", 0.62
-    if "late" in t:
+    if "late" in compact:
         return "late", 0.62
     return None, 0.0
 
@@ -1377,15 +1394,15 @@ class TimingFlashOCR:
             if not want or events is None:
                 time.sleep(0.05)
                 continue
-            # Flash appears after release — poll a few center bands + color fallback.
-            time.sleep(0.05)
+            # Prefer OCR of the post-shot TIMING / EXCELLENT|EARLY|LATE panel text.
+            time.sleep(0.12)  # panel fades in shortly after release
             best = (None, 0.0, "")
-            deadline = time.perf_counter() + 2.0
-            # Primary ROI plus a lower-center band (2K flash often sits mid-frame).
+            deadline = time.perf_counter() + 1.8
+            # TIMING card bands (center). Full crop for text — do not clip with flash-core.
             roi_bands = [
                 list(roi),
-                [0.26, 0.22, 0.74, 0.58],
-                [0.30, 0.08, 0.70, 0.36],
+                [0.28, 0.22, 0.72, 0.50],
+                [0.32, 0.34, 0.68, 0.58],
             ]
             scans = 0
             while time.perf_counter() < deadline:
@@ -1407,33 +1424,40 @@ class TimingFlashOCR:
                 width, height, data = cap
                 text = ""
                 grade, conf = None, 0.0
+                text_hit = False
                 for band in roi_bands:
                     cw, ch, crop = crop_bgr_roi(width, height, data, band)
                     if cw < 16 or ch < 12:
                         continue
-                    fw, fh, flash = crop_flash_core(cw, ch, crop)
-                    # Prefer flash-core, but also score the full band crop.
-                    samples = [(fw, fh, flash), (cw, ch, crop)]
-                    for sw, sh, sample in samples:
-                        if self.backend == "winrt":
-                            try:
-                                t2, g2, c2 = ocr_timing_text(sw, sh, sample)
-                                if g2 and c2 > (conf or 0.0):
-                                    text, grade, conf = t2, g2, c2
-                                elif t2 and not text:
-                                    text = t2
-                            except Exception as exc:
-                                self.detail = f"ocr error: {type(exc).__name__}"
-                                debug_log(self.detail)
-                        c_grade, c_conf, c_name = color_grade_fallback(sw, sh, sample)
+                    if self.backend == "winrt":
+                        try:
+                            t2, g2, c2 = ocr_timing_text(cw, ch, crop)
+                            if g2 and c2 > (conf or 0.0):
+                                text, grade, conf = t2, g2, c2
+                                text_hit = True
+                            elif t2 and not text:
+                                text = t2
+                        except Exception as exc:
+                            self.detail = f"ocr error: {type(exc).__name__}"
+                            debug_log(self.detail)
+                    if text_hit and conf >= 0.70:
+                        break
+                # Color only if TIMING text did not grade (keep Red→Early / Gray→Late).
+                if not text_hit:
+                    for band in roi_bands[:2]:
+                        cw, ch, crop = crop_bgr_roi(width, height, data, band)
+                        if cw < 16 or ch < 12:
+                            continue
+                        fw, fh, flash = crop_flash_core(cw, ch, crop)
+                        c_grade, c_conf, c_name = color_grade_fallback(fw, fh, flash)
                         if c_grade and c_conf > (conf or 0.0):
                             grade, conf, text = (
                                 c_grade,
                                 c_conf,
-                                text or f"(flash:{c_name or c_grade})",
+                                f"(flash:{c_name or c_grade})",
                             )
-                    if grade and conf >= 0.70:
-                        break
+                        if grade and conf >= 0.55:
+                            break
                 scans += 1
                 if grade and conf > best[1]:
                     best = (grade, conf, text)
@@ -1445,14 +1469,14 @@ class TimingFlashOCR:
                     if conf >= 0.55:
                         break
                 else:
-                    if scans == 1 or scans % 4 == 0:
+                    if scans == 1 or scans % 3 == 0:
                         mean_b = _bgr_mean_bright(width, height, data)
                         debug_log(
                             f"ocr scan#{scans} mean={mean_b:.0f} "
                             f"text={text!r} best={best[0]}"
                         )
                     self.detail = f"ocr scanning… text={text!r}"
-                time.sleep(0.06)
+                time.sleep(0.07)
             with self._lock:
                 still = self._want and self._gen == gen
                 self._want = False
