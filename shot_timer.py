@@ -138,8 +138,8 @@ DEFAULT_CONFIG = {
     "adaptive_learn": False,   # nudge release from HUD early/late (+ meter vs timer when Both)
     # OCR Learn: after Auto-Release, read on-screen Early/Excellent/Late flash (feedback only — never the cue).
     "ocr_learn": False,        # OFF until proven; capture + Learn nudge from timing-flash OCR
-    # Center upper band — timing-flash text only (wide ROI pulls jersey/UI and starves WinRT).
-    "ocr_roi": [0.30, 0.18, 0.70, 0.40],
+    # Center flash band (tall enough for 2K Early/Late glyphs; BitBlt+color grade the hue).
+    "ocr_roi": [0.24, 0.12, 0.76, 0.50],
     # Extra hold for run / step-jump / contested: open-loop standing timing is too short for those anims.
     "motion_extra_ms": 140,    # added to cue when left stick engaged during the hold
     "contested_hold": False,   # when ON, always add motion_extra_ms (guarded standing / no stick)
@@ -194,11 +194,13 @@ def load_config():
     return cfg
 
 
-# Wide ROIs that include jersey/UI and fail to grade the timing flash.
+# Prior ROIs that missed the flash band or starved WinRT — auto-migrate to default.
 _LEGACY_OCR_ROIS = {
     (0.18, 0.2, 0.82, 0.55),
     (0.18, 0.20, 0.82, 0.55),
     (0.25, 0.14, 0.75, 0.44),
+    (0.3, 0.18, 0.7, 0.4),
+    (0.30, 0.18, 0.70, 0.40),
 }
 
 
@@ -868,16 +870,43 @@ def _is_timing_green(b, g, r):
     return g >= 90 and g >= r + 20 and g >= b + 20 and g - max(r, b) >= 15
 
 
-def capture_client_bgr(hwnd):
-    """Return (width, height, BGR bytes) of a window client area via PrintWindow, or None."""
-    if not IS_WIN or not hwnd:
+def _bgr_mean_bright(width, height, bgr, step=48):
+    """Rough mean max-channel brightness (subsampled) — detect black/empty captures."""
+    if not bgr or width < 1 or height < 1:
+        return 0.0
+    total = bright = 0
+    row = width * 3
+    for y in range(0, height, step):
+        off = y * row
+        for x in range(0, width, step):
+            i = off + x * 3
+            if i + 2 >= len(bgr):
+                continue
+            bright += max(bgr[i] & 0xFF, bgr[i + 1] & 0xFF, bgr[i + 2] & 0xFF)
+            total += 1
+    return bright / max(total, 1)
+
+
+def _dibits_bgr(hdc, bmp, width, height):
+    """Read 24-bit BGR pixels from a GDI bitmap (tight rows, no stride padding)."""
+    bmi = BITMAPINFO()
+    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = width
+    bmi.bmiHeader.biHeight = -height  # top-down
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 24
+    bmi.bmiHeader.biCompression = 0
+    stride = (width * 3 + 3) & ~3
+    buf = (ctypes.c_char * (stride * height))()
+    if not gdi32.GetDIBits(hdc, bmp, 0, height, buf, ctypes.byref(bmi), 0):
         return None
-    try:
-        left, top, width, height = _rect(hwnd)
-    except Exception:
-        return None
-    if width < 80 or height < 80:
-        return None
+    raw = buf.raw
+    if stride == width * 3:
+        return raw
+    return b"".join(raw[i * stride:i * stride + width * 3] for i in range(height))
+
+
+def _capture_printwindow_bgr(hwnd, width, height):
     hdc = user32.GetDC(hwnd)
     if not hdc:
         return None
@@ -887,32 +916,58 @@ def capture_client_bgr(hwnd):
     ok = user32.PrintWindow(hwnd, mem, 2)  # PW_RENDERFULLCONTENT
     if not ok:
         ok = user32.PrintWindow(hwnd, mem, 0)
-    pixels = None
-    if ok:
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = width
-        bmi.bmiHeader.biHeight = -height  # top-down
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 24
-        bmi.bmiHeader.biCompression = 0
-        stride = ((width * 3 + 3) & ~3)
-        buf = (ctypes.c_char * (stride * height))()
-        if gdi32.GetDIBits(mem, bmp, 0, height, buf, ctypes.byref(bmi), 0):
-            # Tight BGR rows (drop stride padding) for simpler sampling.
-            raw = buf.raw
-            if stride == width * 3:
-                pixels = raw
-            else:
-                rows = [raw[i * stride:i * stride + width * 3] for i in range(height)]
-                pixels = b"".join(rows)
+    pixels = _dibits_bgr(mem, bmp, width, height) if ok else None
     gdi32.SelectObject(mem, old)
     gdi32.DeleteObject(bmp)
     gdi32.DeleteDC(mem)
     user32.ReleaseDC(hwnd, hdc)
-    if not pixels:
+    return pixels
+
+
+def _capture_bitblt_bgr(hwnd, left, top, width, height):
+    """Screen BitBlt of the client rect — works when PrintWindow blacks out DX frames."""
+    screen = user32.GetDC(0)
+    if not screen:
         return None
-    return width, height, pixels
+    mem = gdi32.CreateCompatibleDC(screen)
+    bmp = gdi32.CreateCompatibleBitmap(screen, width, height)
+    old = gdi32.SelectObject(mem, bmp)
+    ok = gdi32.BitBlt(mem, 0, 0, width, height, screen, int(left), int(top), 0x00CC0020)
+    pixels = _dibits_bgr(mem, bmp, width, height) if ok else None
+    gdi32.SelectObject(mem, old)
+    gdi32.DeleteObject(bmp)
+    gdi32.DeleteDC(mem)
+    user32.ReleaseDC(0, screen)
+    return pixels
+
+
+def capture_client_bgr(hwnd):
+    """Return (width, height, BGR bytes) of the game client. PrintWindow, else screen BitBlt."""
+    if not IS_WIN or not hwnd:
+        return None
+    try:
+        left, top, width, height = _rect(hwnd)
+    except Exception:
+        return None
+    if width < 80 or height < 80:
+        return None
+    pw = _capture_printwindow_bgr(hwnd, width, height)
+    pw_bright = _bgr_mean_bright(width, height, pw) if pw else 0.0
+    # DX titles often PrintWindow as near-black; BitBlt the on-screen client instead.
+    if pw is None or pw_bright < 12.0:
+        blt = _capture_bitblt_bgr(hwnd, left, top, width, height)
+        if blt:
+            return width, height, blt
+        if pw:
+            return width, height, pw
+        return None
+    # Prefer richer frame when both succeed (BitBlt can beat a washed PrintWindow).
+    blt = _capture_bitblt_bgr(hwnd, left, top, width, height)
+    if blt:
+        blt_bright = _bgr_mean_bright(width, height, blt)
+        if blt_bright > pw_bright + 8.0:
+            return width, height, blt
+    return width, height, pw
 
 
 def sample_green_ratio(hwnd, rect=None):
@@ -1183,7 +1238,7 @@ def color_grade_fallback(width, height, bgr):
     """
     if width < 8 or height < 8 or not bgr:
         return None, 0.0, ""
-    step = max(1, min(width, height) // 48)
+    step = max(1, min(width, height) // 56)
     red = gray = yellow = green = total = 0
     row = width * 3
     for y in range(0, height, step):
@@ -1194,48 +1249,48 @@ def color_grade_fallback(width, height, bgr):
                 continue
             b, g, r = bgr[i] & 0xFF, bgr[i + 1] & 0xFF, bgr[i + 2] & 0xFF
             bright = max(r, g, b)
-            if bright < 130:
+            if bright < 110:
                 continue
             total += 1
             chroma = max(abs(r - g), abs(g - b), abs(r - b))
             # Red / coral / orange-red → Early.
-            if r >= 165 and g <= 130 and b <= 120 and r >= g + 35 and bright >= 160:
+            if r >= 140 and g <= 145 and b <= 130 and r >= g + 25 and bright >= 145:
                 red += 1
             # Yellow / gold / amber → Early (same family as red).
             elif (
-                r >= 150 and g >= 110 and b <= 120
-                and r >= b + 30 and g >= b + 15
-                and (r + g) >= 280
+                r >= 130 and g >= 95 and b <= 140
+                and r >= b + 15 and g >= b
+                and (r + g) >= 240
             ):
                 yellow += 1
             # Bright gray / silver flash → Late (not Excellent).
-            elif chroma <= 36 and bright >= 155:
+            elif chroma <= 42 and bright >= 140:
                 gray += 1
             # Green → Excellent only.
-            elif g >= 150 and g >= r + 15 and g >= b + 15:
+            elif g >= 140 and g >= r + 12 and g >= b + 12:
                 green += 1
             else:
                 total -= 1
                 continue
-    if total < 5:
+    if total < 3:
         return None, 0.0, ""
     votes = {"red": red, "yellow": yellow, "gray": gray, "green": green}
     hue = max(votes, key=votes.get)
     n = votes[hue]
-    if n < 3:
+    if n < 2:
         return None, 0.0, ""
     share = n / max(total, 1)
-    conf = min(0.90, 0.34 + share * 0.70)
+    conf = min(0.92, 0.30 + share * 0.75)
     if hue in ("red", "yellow"):
-        if share < 0.20:
+        if share < 0.12:
             return None, 0.0, ""
         return "early", conf, hue
     if hue == "gray":
-        if share < 0.22:
+        if share < 0.14:
             return None, 0.0, ""
         return "late", conf, "gray"
     # green
-    if share < 0.35:
+    if share < 0.28:
         return None, 0.0, ""
     return "excellent", conf, "green"
 
@@ -1322,57 +1377,64 @@ class TimingFlashOCR:
             if not want or events is None:
                 time.sleep(0.05)
                 continue
-            # Flash appears shortly after release — poll center flash band.
-            time.sleep(0.10)
+            # Flash appears after release — poll a few center bands + color fallback.
+            time.sleep(0.05)
             best = (None, 0.0, "")
-            deadline = time.perf_counter() + 1.25
+            deadline = time.perf_counter() + 2.0
+            # Primary ROI plus a lower-center band (2K flash often sits mid-frame).
+            roi_bands = [
+                list(roi),
+                [0.26, 0.22, 0.74, 0.58],
+                [0.30, 0.08, 0.70, 0.36],
+            ]
+            scans = 0
             while time.perf_counter() < deadline:
                 with self._lock:
                     if not self._want or self._gen != gen:
                         break
                     hwnd = GAME_TARGET.get("hwnd")
                     roi = list(self._roi)
+                    roi_bands[0] = list(roi)
                 if not hwnd:
                     self.detail = "ocr: no game window"
-                    time.sleep(0.07)
+                    time.sleep(0.06)
                     continue
                 cap = capture_client_bgr(hwnd)
                 if not cap:
                     self.detail = "ocr: capture failed"
-                    time.sleep(0.07)
+                    time.sleep(0.06)
                     continue
                 width, height, data = cap
-                cw, ch, crop = crop_bgr_roi(width, height, data, roi)
-                if cw < 16 or ch < 12:
-                    self.detail = "ocr: ROI too small"
-                    time.sleep(0.07)
-                    continue
-                # Upper-center of ROI: glyphs, not jersey/UI below the flash.
-                fw, fh, flash = crop_flash_core(cw, ch, crop)
                 text = ""
                 grade, conf = None, 0.0
-                if self.backend == "winrt":
-                    try:
-                        text, grade, conf = ocr_timing_text(fw, fh, flash)
-                        if grade is None:
-                            t2, g2, c2 = ocr_timing_text(cw, ch, crop)
-                            if g2 and c2 > (conf or 0.0):
-                                text, grade, conf = t2, g2, c2
-                            elif t2 and not text:
-                                text = t2
-                    except Exception as exc:
-                        text = ""
-                        grade, conf = None, 0.0
-                        self.detail = f"ocr error: {type(exc).__name__}"
-                        debug_log(self.detail)
-                if grade is None:
-                    c_grade, c_conf, c_name = color_grade_fallback(fw, fh, flash)
-                    if c_grade and c_conf > conf:
-                        grade, conf, text = (
-                            c_grade,
-                            c_conf,
-                            text or f"(flash:{c_name or c_grade})",
-                        )
+                for band in roi_bands:
+                    cw, ch, crop = crop_bgr_roi(width, height, data, band)
+                    if cw < 16 or ch < 12:
+                        continue
+                    fw, fh, flash = crop_flash_core(cw, ch, crop)
+                    # Prefer flash-core, but also score the full band crop.
+                    samples = [(fw, fh, flash), (cw, ch, crop)]
+                    for sw, sh, sample in samples:
+                        if self.backend == "winrt":
+                            try:
+                                t2, g2, c2 = ocr_timing_text(sw, sh, sample)
+                                if g2 and c2 > (conf or 0.0):
+                                    text, grade, conf = t2, g2, c2
+                                elif t2 and not text:
+                                    text = t2
+                            except Exception as exc:
+                                self.detail = f"ocr error: {type(exc).__name__}"
+                                debug_log(self.detail)
+                        c_grade, c_conf, c_name = color_grade_fallback(sw, sh, sample)
+                        if c_grade and c_conf > (conf or 0.0):
+                            grade, conf, text = (
+                                c_grade,
+                                c_conf,
+                                text or f"(flash:{c_name or c_grade})",
+                            )
+                    if grade and conf >= 0.70:
+                        break
+                scans += 1
                 if grade and conf > best[1]:
                     best = (grade, conf, text)
                     self.detail = (
@@ -1380,12 +1442,17 @@ class TimingFlashOCR:
                         f"{conf:.0%} text={text!r}"
                     )
                     debug_log(self.detail)
-                    # Accept early when confident enough.
-                    if conf >= 0.70:
+                    if conf >= 0.55:
                         break
                 else:
+                    if scans == 1 or scans % 4 == 0:
+                        mean_b = _bgr_mean_bright(width, height, data)
+                        debug_log(
+                            f"ocr scan#{scans} mean={mean_b:.0f} "
+                            f"text={text!r} best={best[0]}"
+                        )
                     self.detail = f"ocr scanning… text={text!r}"
-                time.sleep(0.08)
+                time.sleep(0.06)
             with self._lock:
                 still = self._want and self._gen == gen
                 self._want = False
