@@ -132,6 +132,9 @@ DEFAULT_CONFIG = {
     "keyboard_shoot": "X",     # keyboard KEYUP fallback when Auto-Release / macro fires
     "cue_mode": "timer",       # timer | meter | both — meter uses on-screen pixels only (no game memory)
     "adaptive_learn": False,   # nudge release from HUD early/late (+ meter vs timer when Both)
+    # Extra hold for run / step-jump / contested: open-loop standing timing is too short for those anims.
+    "motion_extra_ms": 140,    # added to cue when left stick engaged during the hold
+    "contested_hold": False,   # when ON, always add motion_extra_ms (guarded standing / no stick)
     "theme": {},               # look of the panel and meter, see DEFAULT_THEME
 }
 
@@ -168,6 +171,11 @@ def load_config():
     mode = str(cfg.get("cue_mode", "timer")).lower().strip()
     cfg["cue_mode"] = mode if mode in CUE_MODES else "timer"
     cfg["adaptive_learn"] = bool(cfg.get("adaptive_learn", False))
+    try:
+        cfg["motion_extra_ms"] = int(min(400, max(0, int(cfg.get("motion_extra_ms", 140)))))
+    except (TypeError, ValueError):
+        cfg["motion_extra_ms"] = 140
+    cfg["contested_hold"] = bool(cfg.get("contested_hold", False))
     # One-time rescue: Learn used to nudge from auto timer cues and could pin release at 0.05.
     if float(cfg.get("release", 0.41)) <= 0.051:
         cfg["release"] = 0.35
@@ -1033,6 +1041,11 @@ class Settings:
         self.keyboard_shoot = cfg.get("keyboard_shoot", "X")
         self.cue_mode = cfg.get("cue_mode", "timer")
         self.adaptive_learn = bool(cfg.get("adaptive_learn", False))
+        try:
+            self.motion_extra_ms = int(min(400, max(0, int(cfg.get("motion_extra_ms", 140)))))
+        except (TypeError, ValueError):
+            self.motion_extra_ms = 140
+        self.contested_hold = bool(cfg.get("contested_hold", False))
         self.sync_target()
         self.sync_feeder()
 
@@ -1043,6 +1056,14 @@ class Settings:
     def wants_auto(self):
         """True when either full-panel Auto-Release or Xbox Macro should fire at cue."""
         return bool(self.auto_release or self.xbox_macro)
+
+    def motion_bonus_s(self, motion_hold):
+        """Extra seconds for contested / run / step-jump open-loop cue (standing unchanged)."""
+        if not self.wants_auto():
+            return 0.0
+        if motion_hold or self.contested_hold:
+            return max(0, self.motion_extra_ms) / 1000.0
+        return 0.0
 
     def uses_meter_cue(self):
         return self.cue_mode in ("meter", "both")
@@ -1104,6 +1125,8 @@ class Timer(threading.Thread):
 
     # Require shoot UP this long before ending a latched hold (filters stepback XInput flicker).
     RELEASE_DEBOUNCE_S = 0.12
+    # After stick centers mid step-jump, X often flickers UP longer than standing debounce.
+    MOTION_RELEASE_DEBOUNCE_S = 0.35
     # Left-stick magnitude (XInput ±32767) treated as running / step-jump engagement.
     STICK_ENGAGED = 10000
 
@@ -1118,6 +1141,7 @@ class Timer(threading.Thread):
         if IS_WIN:
             ctypes.windll.winmm.timeBeginPeriod(1)
         held = fired = shown = auto_done = False
+        motion_hold = False
         t0, last_pad, home, end = 0.0, "init", False, False
         up_since = None
         last_feeder_status = None
@@ -1171,13 +1195,21 @@ class Timer(threading.Thread):
                     raw_down = True
                 else:
                     raw_down = bool(btn & mask)
+                if held and stick_on:
+                    # Sticky: stick may center before the contested/run green window opens.
+                    motion_hold = True
                 if raw_down:
                     up_since = None
                     down = True
-                elif held and not fired and self.s.wants_auto() and stick_on:
-                    # Running / step-jump: keep hold until cue — stick motion must not cancel.
-                    up_since = None
-                    down = True
+                elif held and not fired and self.s.wants_auto() and motion_hold:
+                    # Run / step-jump: keep latched through stick return + X flicker until cue.
+                    if stick_on or raw_down:
+                        up_since = None
+                        down = True
+                    else:
+                        if up_since is None:
+                            up_since = now
+                        down = (now - up_since) < self.MOTION_RELEASE_DEBOUNCE_S
                 elif held:
                     if up_since is None:
                         up_since = now
@@ -1188,6 +1220,7 @@ class Timer(threading.Thread):
                 # held past hold_ms, so quick taps (steals, passes) never trigger the meter.
                 if down and not held:
                     held, t0, fired, shown, auto_done = True, now, False, False, False
+                    motion_hold = bool(stick_on or self.s.contested_hold)
                     up_since = None
                     cue_source = "timer"
                     FEEDER.clear_suppress()
@@ -1199,9 +1232,12 @@ class Timer(threading.Thread):
                     if self.s.wants_auto() or self.s.uses_meter_cue():
                         debug_log._force = True
                         st, detail, active, hh = FEEDER.snapshot()
+                        bonus_s = self.s.motion_bonus_s(motion_hold)
                         debug_log(
                             f"HOLD start button={self.s.button} target={self.s.target_s:.3f}s "
+                            f"cue={self.s.target_s + bonus_s:.3f}s bonus_ms={int(bonus_s * 1000)} "
                             f"mode={self.s.cue_mode} hold_ms={self.s.hold_ms} stick={int(stick_on)} "
+                            f"motion={int(motion_hold)} contested={int(self.s.contested_hold)} "
                             f"feeder={st}/{detail!r} active={active} hidhide={hh}"
                         )
                 elif held and down:
@@ -1210,9 +1246,12 @@ class Timer(threading.Thread):
                         shown = True
                         self.events.put(("press", t0))
                     # Open-loop timer FIRST (never blocked by meter capture — meter is async).
+                    # Motion/contested use a longer cue so standing base ms still works unguarded.
+                    bonus_s = self.s.motion_bonus_s(motion_hold)
+                    cue_target_s = self.s.target_s + bonus_s
                     timer_due = False
                     if self.s.uses_timer_cue():
-                        timer_due = now - t0 >= self.s.target_s - self.s.offset_ms / 1000
+                        timer_due = now - t0 >= cue_target_s - self.s.offset_ms / 1000
                     meter_hit = False
                     if not fired and self.s.uses_meter_cue():
                         meter_hit = METER_CUE.poll(now)  # non-blocking read of side-thread sample
@@ -1238,6 +1277,12 @@ class Timer(threading.Thread):
                         if not shown:
                             shown = True
                             self.events.put(("press", t0))
+                        if bonus_s > 0:
+                            debug_log(
+                                f"CUE extend elapsed={(now - t0)*1000:.1f}ms base={self.s.target_s:.3f}s "
+                                f"cue={cue_target_s:.3f}s bonus_ms={int(bonus_s * 1000)} "
+                                f"motion={int(motion_hold)} stick={int(stick_on)}"
+                            )
                         # Cue clears shoot; drop latch so suppress owns the virtual report.
                         FEEDER.set_latch_shoot(False)
                         fired, auto_done = self._fire_cue(t0, now, cue_source)
@@ -1247,11 +1292,13 @@ class Timer(threading.Thread):
                 elif held and not down:
                     # Last chance: if the open-loop timer is already due, fire instead of abandoning
                     # (seen in logs as HOLD end ~target with fired=False during step-jump).
+                    bonus_s = self.s.motion_bonus_s(motion_hold)
+                    cue_target_s = self.s.target_s + bonus_s
                     timer_due = (
                         self.s.wants_auto()
                         and not fired
                         and self.s.uses_timer_cue()
-                        and (now - t0 >= self.s.target_s - self.s.offset_ms / 1000)
+                        and (now - t0 >= cue_target_s - self.s.offset_ms / 1000)
                     )
                     if timer_due:
                         if not shown:
@@ -1261,6 +1308,7 @@ class Timer(threading.Thread):
                         fired, auto_done = self._fire_cue(t0, now, "timer-late")
                         debug_log(
                             f"HOLD end-rescue cue elapsed={(now - t0)*1000:.1f}ms "
+                            f"cue={cue_target_s:.3f}s motion={int(motion_hold)} "
                             f"stick={int(stick_on)} (shoot-up at target during stick/flicker)"
                         )
                         # Stay held with suppress; require a fresh UP debounce before ending.
@@ -1269,9 +1317,11 @@ class Timer(threading.Thread):
                         if self.s.wants_auto() or self.s.uses_meter_cue():
                             debug_log(
                                 f"HOLD end elapsed={(now - t0)*1000:.1f}ms fired={fired} "
-                                f"auto_done={auto_done} stick={int(stick_on)} meter={METER_CUE.detail}"
+                                f"auto_done={auto_done} stick={int(stick_on)} "
+                                f"motion={int(motion_hold)} meter={METER_CUE.detail}"
                             )
                         held = False
+                        motion_hold = False
                         up_since = None
                         METER_CUE.stop_watch()
                         FEEDER.set_latch_shoot(False)
@@ -1859,6 +1909,30 @@ class Panel(QWidget):
         self.learn_lbl.setWordWrap(True)
         learn_row.addWidget(self.learn_lbl, 1)
         v.addLayout(learn_row)
+
+        v.addWidget(QLabel("CONTESTED / ON-MOVE", objectName="cap"))
+        motion_row = QHBoxLayout()
+        motion_row.setSpacing(6)
+        self.contested_btn = QPushButton("Contested +", objectName="pill", checkable=True)
+        self.contested_btn.setChecked(bool(s.contested_hold))
+        self.contested_btn.setToolTip(
+            "When ON, Auto-Release holds longer by Motion extra ms for guarded standing jumpers. "
+            "Run / step-jump stick motion adds the same extra automatically."
+        )
+        self.contested_btn.toggled.connect(lambda on: self.set_attr("contested_hold", bool(on)))
+        motion_row.addWidget(self.contested_btn)
+        motion_row.addWidget(QLabel("extra", objectName="cap"))
+        self.motion_extra = QSpinBox(
+            minimum=0, maximum=400, singleStep=10, suffix=" ms", value=int(s.motion_extra_ms)
+        )
+        self.motion_extra.setToolTip(
+            "Added to the open-loop cue when left stick is engaged during the hold, "
+            "or when Contested + is ON. Standing unguarded uses base release only."
+        )
+        self.motion_extra.valueChanged.connect(lambda val: self.set_attr("motion_extra_ms", int(val)))
+        motion_row.addWidget(self.motion_extra)
+        motion_row.addStretch()
+        v.addLayout(motion_row)
         v.addWidget(self._sep())
 
         v.addWidget(QLabel("GAME WINDOW", objectName="cap"))
@@ -2053,17 +2127,25 @@ class Panel(QWidget):
         apply_release_seconds(self, seconds)
 
     def set_attr(self, key, val):
+        if key == "motion_extra_ms":
+            try:
+                val = int(min(400, max(0, int(val))))
+            except (TypeError, ValueError):
+                val = getattr(self.s, "motion_extra_ms", 140)
         setattr(self.s, key, val)
         self.cfg[key] = val
         if key in ("release", "animation_speed"):
             self.s.sync_target()
             self.show_value()
-            macro = getattr(self, "macro", None)
-            if macro is not None:
-                macro.sync()
         if key in ("auto_release", "xbox_macro"):
             self.s.sync_feeder()
         save_config(self.cfg)
+        macro = getattr(self, "macro", None)
+        if macro is not None and key in (
+            "release", "animation_speed", "auto_release", "xbox_macro",
+            "contested_hold", "motion_extra_ms", "cue_mode", "adaptive_learn",
+        ):
+            macro.sync()
 
     def pick_cue_mode(self, button):
         mode = button.property("cue_mode") or "timer"
@@ -2288,6 +2370,20 @@ class XboxMacroBar(QWidget):
         self.macro_btn.toggled.connect(self.set_macro)
         v.addWidget(self.macro_btn)
 
+        cont_row = QHBoxLayout()
+        cont_row.setSpacing(6)
+        self.contested_btn = QPushButton("Contested +", objectName="pill", checkable=True)
+        self.contested_btn.setToolTip(
+            "Longer Auto-Release for guarded standing. Run/step-jump stick adds the same "
+            f"+{int(s.motion_extra_ms)} ms automatically (change under Full settings)."
+        )
+        self.contested_btn.toggled.connect(self.set_contested)
+        cont_row.addWidget(self.contested_btn, 1)
+        self.motion_hint = QLabel(objectName="hint")
+        self.motion_hint.setWordWrap(True)
+        cont_row.addWidget(self.motion_hint, 1)
+        v.addLayout(cont_row)
+
         self.status = QLabel(objectName="status")
         self.status.setWordWrap(True)
         v.addWidget(self.status)
@@ -2314,6 +2410,15 @@ class XboxMacroBar(QWidget):
         self.macro_btn.setChecked(on)
         self.macro_btn.setText("Xbox Macro  ON" if on else "Xbox Macro  OFF")
         self.macro_btn.blockSignals(False)
+        extra = int(getattr(self.s, "motion_extra_ms", 140))
+        contested = bool(getattr(self.s, "contested_hold", False))
+        self.contested_btn.blockSignals(True)
+        self.contested_btn.setChecked(contested)
+        self.contested_btn.setText(f"Contested +{extra} ms" if contested else "Contested +")
+        self.contested_btn.blockSignals(False)
+        self.motion_hint.setText(
+            f"Stick/run auto +{extra} ms · standing base unchanged"
+        )
         self.refresh_status()
 
     def _commit_release(self, seconds):
@@ -2345,6 +2450,11 @@ class XboxMacroBar(QWidget):
         mode = getattr(self.s, "cue_mode", "timer")
         bits.append(f"{dot(self.t['accent'])} Cue: {mode}"
                     + (" · learn ON" if getattr(self.s, "adaptive_learn", False) else " · learn off"))
+        extra = int(getattr(self.s, "motion_extra_ms", 140))
+        if getattr(self.s, "contested_hold", False):
+            bits.append(f"{dot(self.t['accent'])} Contested hold +{extra} ms")
+        else:
+            bits.append(f"{dot(self.t['muted'])} Motion/stick +{extra} ms (Contested off)")
         if self.s.uses_meter_cue() and METER_CUE.detail:
             bits.append(f"{dot(self.t['muted'])} Meter: {METER_CUE.detail}")
         if remote_play_running():
@@ -2360,9 +2470,18 @@ class XboxMacroBar(QWidget):
         self.s.sync_feeder()
         save_config(self.cfg)
         self.sync()
-        if self.panel is not None:
-            # Keep full panel's sense of shared settings consistent if it grows a mirror control later.
+        if self.panel is not None and hasattr(self.panel, "auto_btn"):
             pass
+
+    def set_contested(self, on):
+        self.s.contested_hold = bool(on)
+        self.cfg["contested_hold"] = self.s.contested_hold
+        save_config(self.cfg)
+        self.sync()
+        if self.panel is not None and hasattr(self.panel, "contested_btn"):
+            self.panel.contested_btn.blockSignals(True)
+            self.panel.contested_btn.setChecked(self.s.contested_hold)
+            self.panel.contested_btn.blockSignals(False)
 
     def nudge(self, d):
         apply_release_seconds(self, round(min(2.0, max(0.05, self.s.release + d)), 3))
