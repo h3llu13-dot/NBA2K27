@@ -138,8 +138,8 @@ DEFAULT_CONFIG = {
     "adaptive_learn": False,   # nudge release from HUD early/late (+ meter vs timer when Both)
     # OCR Learn: after Auto-Release, read on-screen Early/Excellent/Late flash (feedback only — never the cue).
     "ocr_learn": False,        # OFF until proven; capture + Learn nudge from timing-flash OCR
-    # Client-area fractions [x0, y0, x1, y1] for the timing-text ROI (center / upper-mid by default).
-    "ocr_roi": [0.18, 0.20, 0.82, 0.55],
+    # Center upper band — timing-flash text only (wide ROI pulls jersey/UI and starves WinRT).
+    "ocr_roi": [0.30, 0.18, 0.70, 0.40],
     # Extra hold for run / step-jump / contested: open-loop standing timing is too short for those anims.
     "motion_extra_ms": 140,    # added to cue when left stick engaged during the hold
     "contested_hold": False,   # when ON, always add motion_extra_ms (guarded standing / no stick)
@@ -194,6 +194,14 @@ def load_config():
     return cfg
 
 
+# Wide ROIs that include jersey/UI and fail to grade the timing flash.
+_LEGACY_OCR_ROIS = {
+    (0.18, 0.2, 0.82, 0.55),
+    (0.18, 0.20, 0.82, 0.55),
+    (0.25, 0.14, 0.75, 0.44),
+}
+
+
 def _clean_ocr_roi(raw):
     """Normalize OCR ROI to four clamped fractions of the game client area."""
     default = list(DEFAULT_CONFIG["ocr_roi"])
@@ -206,7 +214,11 @@ def _clean_ocr_roi(raw):
     x0, y0, x1, y1 = [min(0.98, max(0.0, v)) for v in vals]
     if x1 - x0 < 0.10 or y1 - y0 < 0.08:
         return default
-    return [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)]
+    cleaned = [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)]
+    # Auto-migrate jersey-wide / failed bands to the flash-text ROI.
+    if tuple(cleaned) in _LEGACY_OCR_ROIS:
+        return default
+    return cleaned
 
 
 def save_config(cfg):
@@ -1049,6 +1061,75 @@ def bgr_to_bmp24(width, height, bgr):
     return header + pixels
 
 
+def crop_flash_core(width, height, bgr):
+    """Keep the upper-center of an OCR crop — timing glyphs, not jersey/UI below."""
+    if width < 24 or height < 16 or not bgr:
+        return width, height, bgr
+    x0, x1 = int(width * 0.12), int(width * 0.88)
+    y0, y1 = int(height * 0.02), int(height * 0.65)
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(width, max(x0 + 8, x1)), min(height, max(y0 + 8, y1))
+    row = width * 3
+    out = bytearray()
+    for y in range(y0, y1):
+        off = y * row + x0 * 3
+        out.extend(bgr[off:off + (x1 - x0) * 3])
+    return x1 - x0, y1 - y0, bytes(out)
+
+
+def contrast_flash_bgr(width, height, bgr):
+    """Force bright flash pixels to white on black — helps WinRT read 2K timing text."""
+    out = bytearray(len(bgr))
+    for i in range(0, len(bgr), 3):
+        b, g, r = bgr[i] & 0xFF, bgr[i + 1] & 0xFF, bgr[i + 2] & 0xFF
+        if max(r, g, b) >= 155:
+            out[i:i + 3] = b"\xff\xff\xff"
+        else:
+            out[i:i + 3] = b"\x00\x00\x00"
+    return bytes(out)
+
+
+def upscale2_bgr(width, height, bgr):
+    """Nearest-neighbor 2× upscale (no Pillow) so OCR sees larger glyphs."""
+    ow, oh = width * 2, height * 2
+    out = bytearray(ow * oh * 3)
+    row = width * 3
+    for y in range(height):
+        for x in range(width):
+            i = y * row + x * 3
+            pix = bgr[i:i + 3]
+            for dy in (0, 1):
+                base = ((y * 2 + dy) * ow + x * 2) * 3
+                out[base:base + 3] = pix
+                out[base + 3:base + 6] = pix
+    return ow, oh, bytes(out)
+
+
+def ocr_timing_text(width, height, bgr):
+    """Run WinRT OCR on raw + contrast/upscaled variants; return best (text, grade, conf)."""
+    if not _winrt_ocr_available() or width < 8 or height < 8:
+        return "", None, 0.0
+    variants = [(width, height, bgr)]
+    try:
+        variants.append((width, height, contrast_flash_bgr(width, height, bgr)))
+        uw, uh, ub = upscale2_bgr(width, height, contrast_flash_bgr(width, height, bgr))
+        variants.append((uw, uh, ub))
+    except Exception:
+        pass
+    best_text, best_grade, best_conf = "", None, 0.0
+    for w, h, pix in variants:
+        try:
+            text = winrt_ocr_bmp_sync(bgr_to_bmp24(w, h, pix))
+        except Exception:
+            continue
+        grade, conf = parse_timing_grade(text)
+        if grade and conf > best_conf:
+            best_text, best_grade, best_conf = text, grade, conf
+        elif text and not best_text:
+            best_text = text
+    return best_text, best_grade, best_conf
+
+
 def parse_timing_grade(text):
     """Map OCR text → (grade_key, confidence) or (None, 0)."""
     if not text:
@@ -1202,10 +1283,10 @@ class TimingFlashOCR:
             if not want or events is None:
                 time.sleep(0.05)
                 continue
-            # Flash usually appears shortly after release — poll a short window.
-            time.sleep(0.07)
+            # Flash appears shortly after release — poll center flash band.
+            time.sleep(0.10)
             best = (None, 0.0, "")
-            deadline = time.perf_counter() + 0.95
+            deadline = time.perf_counter() + 1.25
             while time.perf_counter() < deadline:
                 with self._lock:
                     if not self._want or self._gen != gen:
@@ -1214,35 +1295,41 @@ class TimingFlashOCR:
                     roi = list(self._roi)
                 if not hwnd:
                     self.detail = "ocr: no game window"
-                    time.sleep(0.08)
+                    time.sleep(0.07)
                     continue
                 cap = capture_client_bgr(hwnd)
                 if not cap:
                     self.detail = "ocr: capture failed"
-                    time.sleep(0.08)
+                    time.sleep(0.07)
                     continue
                 width, height, data = cap
                 cw, ch, crop = crop_bgr_roi(width, height, data, roi)
                 if cw < 16 or ch < 12:
                     self.detail = "ocr: ROI too small"
-                    time.sleep(0.08)
+                    time.sleep(0.07)
                     continue
+                # Upper-center of ROI: glyphs, not jersey/UI below the flash.
+                fw, fh, flash = crop_flash_core(cw, ch, crop)
                 text = ""
                 grade, conf = None, 0.0
                 if self.backend == "winrt":
                     try:
-                        bmp = bgr_to_bmp24(cw, ch, crop)
-                        text = winrt_ocr_bmp_sync(bmp)
-                        grade, conf = parse_timing_grade(text)
+                        text, grade, conf = ocr_timing_text(fw, fh, flash)
+                        if grade is None:
+                            t2, g2, c2 = ocr_timing_text(cw, ch, crop)
+                            if g2 and c2 > (conf or 0.0):
+                                text, grade, conf = t2, g2, c2
+                            elif t2 and not text:
+                                text = t2
                     except Exception as exc:
                         text = ""
                         grade, conf = None, 0.0
                         self.detail = f"ocr error: {type(exc).__name__}"
                         debug_log(self.detail)
                 if grade is None:
-                    c_grade, c_conf = color_grade_fallback(cw, ch, crop)
+                    c_grade, c_conf = color_grade_fallback(fw, fh, flash)
                     if c_grade and c_conf > conf:
-                        grade, conf, text = c_grade, c_conf, text or f"(color:{c_grade})"
+                        grade, conf, text = c_grade, c_conf, text or f"(flash:{c_grade})"
                 if grade and conf > best[1]:
                     best = (grade, conf, text)
                     self.detail = (
@@ -1255,7 +1342,7 @@ class TimingFlashOCR:
                         break
                 else:
                     self.detail = f"ocr scanning… text={text!r}"
-                time.sleep(0.09)
+                time.sleep(0.08)
             with self._lock:
                 still = self._want and self._gen == gen
                 self._want = False
