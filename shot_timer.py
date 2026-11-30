@@ -1091,8 +1091,8 @@ GRADE_ERR_S = {
     "slightly_late": 0.005,
     "late": 0.005,
 }
-OCR_TEXT_LEARN_MIN = 0.50
-OCR_COLOR_LEARN_MIN = 0.36  # flash Red/Gray alone can nudge at mid conf
+OCR_TEXT_LEARN_MIN = 0.45  # TIMING-panel Early/Late/Excellent text
+# Color-only (flash:gray/red) must NEVER nudge — gray chrome was inventing Late on real EARLY.
 
 
 def crop_bgr_roi(width, height, data, roi):
@@ -1222,25 +1222,26 @@ def parse_timing_grade(text):
     t = (t.replace("earlh", "early").replace("excelent", "excellent")
          .replace("exceilent", "excellent").replace("excell ent", "excellent")
          .replace("sljghtly", "slightly").replace("slightiy", "slightly")
-         .replace("1ate", "late").replace("iate", "late"))
+         .replace("1ate", "late"))
     compact = t.replace(" ", "")
+    # EARLY before LATE — never let a false late substring invert a real early.
     if "slightly" in t and "early" in t:
-        return "slightly_early", 0.88
-    if "slightly" in t and "late" in t:
-        return "slightly_late", 0.88
+        return "slightly_early", 0.90
     if "excellent" in t or "perfect" in t or compact.startswith("excell"):
         return "excellent", 0.92
-    if re.search(r"\bearly\b", t) or compact.startswith("earl"):
-        return "early", 0.85
-    if re.search(r"\blate\b", t) or compact.endswith("late") or compact == "late":
-        return "late", 0.85
-    # Loose contains (still learnable).
+    if re.search(r"\bearly\b", t) or "early" in compact or compact.startswith("earl"):
+        return "early", 0.90
+    if "slightly" in t and "late" in t:
+        return "slightly_late", 0.90
+    if re.search(r"\blate\b", t) or compact == "late" or re.search(r"(^|[^a-z])late$", compact):
+        return "late", 0.90
+    # Loose contains (still learnable) — Early still wins over Late if both appear.
     if "excell" in compact:
         return "excellent", 0.75
-    if "early" in compact or "earl" in compact:
-        return "early", 0.62
-    if "late" in compact:
-        return "late", 0.62
+    if "earl" in compact:
+        return "early", 0.70
+    if "late" in compact and "early" not in compact and "earl" not in compact:
+        return "late", 0.70
     return None, 0.0
 
 
@@ -1442,24 +1443,22 @@ class TimingFlashOCR:
                             debug_log(self.detail)
                     if text_hit and conf >= 0.70:
                         break
-                # Color only if TIMING text did not grade (keep Red→Early / Gray→Late).
-                if not text_hit:
-                    for band in roi_bands[:2]:
+                # Color is display-only hint — NEVER promote flash:gray/red to a Learn grade
+                # (gray chrome was labeling real TIMING EARLY as Late and decreasing the dial).
+                if not text_hit and scans == 0:
+                    for band in roi_bands[:1]:
                         cw, ch, crop = crop_bgr_roi(width, height, data, band)
                         if cw < 16 or ch < 12:
                             continue
                         fw, fh, flash = crop_flash_core(cw, ch, crop)
-                        c_grade, c_conf, c_name = color_grade_fallback(fw, fh, flash)
-                        if c_grade and c_conf > (conf or 0.0):
-                            grade, conf, text = (
-                                c_grade,
-                                c_conf,
-                                f"(flash:{c_name or c_grade})",
+                        _cg, _cc, c_name = color_grade_fallback(fw, fh, flash)
+                        if c_name:
+                            debug_log(
+                                f"ocr color hint only (flash:{c_name}) — wait for TIMING text"
                             )
-                        if grade and conf >= 0.55:
                             break
                 scans += 1
-                if grade and conf > best[1]:
+                if text_hit and grade and conf > best[1]:
                     best = (grade, conf, text)
                     self.detail = (
                         f"ocr {GRADE_LABELS.get(grade, grade)} "
@@ -1548,33 +1547,52 @@ class AdaptiveLearner:
         return self._apply_step(settings, cfg, actual_s - settings.target_s, source)
 
     def observe_grade(self, settings, cfg, grade, confidence=0.0, text=""):
-        """Nudge from OCR/color flash. Requires OCR Learn ON. Never the release trigger.
+        """Nudge from TIMING-panel OCR text only. Never the release trigger.
 
-        Red/Early → +5 ms. Gray/Late → −5 ms. Excellent → 0. Caps ±5 ms/shot, floor 0.20s.
+        Hard lock (never invert): EARLY → +5 ms, LATE → −5 ms, EXCELLENT → 0.
+        Color-only (flash:gray/red) is refused — it inverted real EARLY shots.
         """
         if not getattr(settings, "ocr_learn", False):
+            return False
+        raw = (text or "").strip()
+        # Re-parse TIMING words from OCR text — trust panel text over any grade key.
+        text_grade, text_conf = parse_timing_grade(raw)
+        if text_grade:
+            grade = text_grade
+            confidence = max(float(confidence or 0.0), float(text_conf or 0.0))
+        elif raw.startswith("(flash:") or raw.startswith("(color:"):
+            self.note = (
+                f"ocr learn: refuse color-only {raw} — need TIMING text "
+                f"EARLY(+5)/LATE(−5)/EXCELLENT(0)"
+            )
+            debug_log(self.note)
             return False
         if not grade or grade not in GRADE_NUDGE_S:
             self.note = "ocr learn: no grade"
             return False
-        raw = (text or "").strip()
-        is_flash = raw.startswith("(flash:") or raw.startswith("(color:")
-        need = OCR_COLOR_LEARN_MIN if is_flash else OCR_TEXT_LEARN_MIN
-        kind = "flash" if is_flash else "text"
-        if confidence < need:
+        if confidence < OCR_TEXT_LEARN_MIN:
             self.note = (
                 f"ocr learn: low conf {confidence:.0%} "
-                f"({GRADE_LABELS.get(grade, grade)} {kind}) — need ≥{need:.0%}"
+                f"({GRADE_LABELS.get(grade, grade)} text) — need ≥{OCR_TEXT_LEARN_MIN:.0%}"
             )
             debug_log(self.note)
             return False
-        step = float(GRADE_NUDGE_S[grade])
-        label = GRADE_LABELS.get(grade, grade)
+        # Hard sign lock — never route through err / −err (that inverted the dial).
+        family = grade
+        if grade in ("early", "slightly_early"):
+            family, step = "early", 0.005
+        elif grade in ("late", "slightly_late"):
+            family, step = "late", -0.005
+        elif grade == "excellent":
+            family, step = "excellent", 0.0
+        else:
+            self.note = f"ocr learn: unknown grade {grade!r}"
+            return False
+        label = GRADE_LABELS.get(family, family)
         if abs(step) < 0.001:
-            self.note = f"ocr: {label} ({confidence:.0%} {kind}) — no change"
+            self.note = f"ocr: {label} ({confidence:.0%} text) — 0 ms [HARD-BLOCK]"
             debug_log(self.note)
             return False
-        step = max(-0.005, min(0.005, step))
         old = settings.release
         settings.release = round(min(2.0, max(0.20, settings.release + step)), 3)
         settings.archetype = "custom"
@@ -1584,7 +1602,7 @@ class AdaptiveLearner:
         self.shots += 1
         self.note = (
             f"ocr learn #{self.shots}: {old:.3f}→{settings.release:.3f}s "
-            f"({label} {confidence:.0%} {kind} {step * 1000:+.0f} ms)"
+            f"({label} {confidence:.0%} text {step * 1000:+.0f} ms)"
         )
         debug_log(self.note)
         return True
