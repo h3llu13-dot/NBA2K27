@@ -970,18 +970,33 @@ def sample_green_ratio(hwnd, rect=None):
     return green / total, ""
 
 
-# Curved shot-meter ROI (client fractions) — lower-center where 2K meter usually sits.
-DEFAULT_METER_ROI = [0.18, 0.42, 0.82, 0.98]
+# 2K in-game curved shot meter ROI (client fractions) — NOT the Macro overlay bar.
+DEFAULT_METER_ROI = [0.20, 0.45, 0.80, 0.97]
+
+
+def _is_macro_purple(b, g, r):
+    """Macro overlay purple/magenta bar — never treat as 2K meter tip."""
+    return r >= 120 and b >= 120 and g <= min(r, b) - 25
+
+
+def _is_meter_sweet_green(b, g, r):
+    """Bright neon sweet-spot on the 2K curved meter (not court grass / Macro zone)."""
+    return (
+        g >= 130
+        and g >= r + 35
+        and g >= b + 35
+        and (g - max(r, b)) >= 25
+        and max(r, g, b) >= 140
+    )
 
 
 def _is_meter_fill_pixel(b, g, r):
     """2K curved-meter fill tip (white/cream/cyan) — never Macro purple."""
-    if _is_timing_green(b, g, r):
+    if _is_meter_sweet_green(b, g, r) or _is_timing_green(b, g, r):
+        return False
+    if _is_macro_purple(b, g, r):
         return False
     bright = max(r, g, b)
-    # Macro purple / magenta bar (#AA55FF-ish) — not the game meter tip.
-    if r >= 120 and b >= 120 and g <= min(r, b) - 25:
-        return False
     chroma = max(abs(r - g), abs(g - b), abs(r - b))
     # White / silver tip.
     if bright >= 150 and chroma <= 55 and min(r, g, b) >= 100:
@@ -995,8 +1010,39 @@ def _is_meter_fill_pixel(b, g, r):
     return False
 
 
+def _is_meter_overshoot_pixel(b, g, r):
+    """Amber/red tip past the green window — Late overshoot on the 2K meter.
+
+    White fill often stops at green; the tip past green turns warm. Without this,
+    Late grades as Excellent and never nudges −5.
+    """
+    if _is_meter_sweet_green(b, g, r) or _is_timing_green(b, g, r):
+        return False
+    if _is_macro_purple(b, g, r):
+        return False
+    bright = max(r, g, b)
+    # Red tip past sweet spot.
+    if bright >= 150 and r >= 160 and r >= g + 20 and r >= b + 25:
+        return True
+    # Amber / gold tip past sweet spot.
+    if (
+        bright >= 155
+        and r >= 150
+        and g >= 80
+        and g <= 190
+        and b <= 110
+        and r >= b + 35
+        and r >= g - 10
+    ):
+        return True
+    return False
+
+
 def grade_meter_tip_bgr(width, height, data, roi=None):
-    """Grade tip vs green from raw BGR. tip under→early, in→excellent, past→late."""
+    """Grade 2K curved-meter tip vs neon green (not Macro overlay bar).
+
+    tip under green → early (+5); in green → excellent (0); past green → late (−5).
+    """
     try:
         x0f, y0f, x1f, y1f = [float(v) for v in (roi or DEFAULT_METER_ROI)[:4]]
     except (TypeError, ValueError):
@@ -1022,9 +1068,10 @@ def grade_meter_tip_bgr(width, height, data, roi=None):
                 continue
             b, g, r = data[i] & 0xFF, data[i + 1] & 0xFF, data[i + 2] & 0xFF
             ci = x - xa
-            if _is_timing_green(b, g, r):
+            # Neon sweet-spot only — court grass was inflating green to full width.
+            if _is_meter_sweet_green(b, g, r):
                 green_w[ci] += 1
-            elif _is_meter_fill_pixel(b, g, r):
+            elif _is_meter_fill_pixel(b, g, r) or _is_meter_overshoot_pixel(b, g, r):
                 fill_w[ci] += 1
 
     def _smooth(arr):
@@ -1040,29 +1087,51 @@ def grade_meter_tip_bgr(width, height, data, roi=None):
         return None, 0.0, "meter: no green window"
     if fmax < 2:
         return None, 0.0, "meter: no fill tip"
-    g_thresh = max(2, int(gmax * 0.22))
+    # Contiguous green cluster around the peak (reject court-wide first→last span).
+    peak = max(range(cols), key=lambda i: green_w[i])
+    g_thresh = max(2, int(gmax * 0.28))
+    green_lo = green_hi = peak
+    while green_lo > 0 and green_w[green_lo - 1] >= g_thresh:
+        green_lo -= 1
+    while green_hi < cols - 1 and green_w[green_hi + 1] >= g_thresh:
+        green_hi += 1
+    if (green_hi - green_lo) > int(cols * 0.35):
+        g_thresh = max(g_thresh + 1, int(gmax * 0.45))
+        green_lo = green_hi = peak
+        while green_lo > 0 and green_w[green_lo - 1] >= g_thresh:
+            green_lo -= 1
+        while green_hi < cols - 1 and green_w[green_hi + 1] >= g_thresh:
+            green_hi += 1
     f_thresh = max(2, int(fmax * 0.22))
-    g_idxs = [i for i, v in enumerate(green_w) if v >= g_thresh]
     f_idxs = [i for i, v in enumerate(fill_w) if v >= f_thresh]
-    if not g_idxs or not f_idxs:
-        return None, 0.0, "meter: weak green/fill"
-    green_lo, green_hi = g_idxs[0], g_idxs[-1]
-    # Expand single-column green to a small window so Late/Early still grade.
+    if not f_idxs:
+        return None, 0.0, "meter: weak fill tip"
+    # Expand single-column green so Late/Early still grade.
     if green_hi - green_lo < 4:
         mid = (green_lo + green_hi) // 2
         green_lo = max(0, mid - 4)
         green_hi = min(cols - 1, mid + 4)
-    tip = f_idxs[-1]  # fill advances L→R through green
+    tip = f_idxs[-1]  # fill + overshoot advance L→R through / past green
     span = max(8, green_hi - green_lo)
-    pad = max(2, int(span * 0.10))
-    if tip < green_lo - pad:
+    early_pad = max(2, int(span * 0.10))
+    # Smaller Late pad — tip just past green_hi must be Late (−5), not Excellent.
+    late_pad = max(1, int(span * 0.05))
+    if tip < green_lo - early_pad:
         dist = (green_lo - tip) / float(cols)
         conf = min(0.95, 0.58 + dist * 0.9)
-        return "early", conf, f"(meter:tip<{green_lo} green={green_lo}-{green_hi})"
-    if tip > green_hi + pad:
+        return (
+            "early",
+            conf,
+            f"(meter:tip={tip}<{green_lo} green={green_lo}-{green_hi})",
+        )
+    if tip > green_hi + late_pad:
         dist = (tip - green_hi) / float(cols)
         conf = min(0.95, 0.58 + dist * 0.9)
-        return "late", conf, f"(meter:tip>{green_hi} green={green_lo}-{green_hi})"
+        return (
+            "late",
+            conf,
+            f"(meter:tip={tip}>{green_hi} green={green_lo}-{green_hi})",
+        )
     return "excellent", 0.90, f"(meter:tip={tip} green={green_lo}-{green_hi})"
 
 
@@ -1538,14 +1607,22 @@ class TimingFlashOCR:
             except Exception:
                 pass
 
+    @staticmethod
+    def _meter_tip_col(detail):
+        """Parse tip=N from (meter:tip=…) detail for farthest-tip settle."""
+        m = re.search(r"tip=(\d+)", detail or "")
+        return int(m.group(1)) if m else -1
+
     def _sample_meter(self, gen):
-        """Tip vs green while meter still visible. Last good tip = settle (no mid-fill bounce)."""
+        """2K curved-meter tip vs green (not Macro bar). Farthest tip wins (Late sticks)."""
         last_good = (None, 0.0, "")
+        best_tip = -1
         deadline = time.perf_counter() + METER_LEARN_WINDOW_S
         while time.perf_counter() < deadline:
             with self._lock:
                 if not self._want or self._gen != gen:
-                    return None, 0.0, ""
+                    # Keep farthest tip if a new shot re-armed mid-window.
+                    return last_good if last_good[0] else (None, 0.0, "")
                 hwnd = GAME_TARGET.get("hwnd")
             if not hwnd:
                 self.detail = "meter: no game window"
@@ -1553,14 +1630,17 @@ class TimingFlashOCR:
                 continue
             g, c, d = grade_meter_tip(hwnd)
             if g:
-                # Always keep the latest tip — fill freezes at release, then fades.
-                last_good = (g, c, d)
+                tip = self._meter_tip_col(d)
+                # Farthest tip along the arc = release settle (Late past green sticks).
+                if tip >= best_tip:
+                    best_tip = tip
+                    last_good = (g, c, d)
                 self.detail = f"meter {GRADE_LABELS.get(g, g)} {c:.0%} {d}"
                 debug_log(self.detail)
             else:
                 self.detail = d or "meter: scanning tip…"
-                if last_good[0] and "no green" in (d or ""):
-                    # Green vanished after a good tip — settle on last tip.
+                if last_good[0] and ("no green" in (d or "") or "no fill" in (d or "")):
+                    # Meter faded after a good tip — settle on farthest tip.
                     break
             time.sleep(0.025)
         if last_good[0]:
@@ -2831,8 +2911,9 @@ class Panel(QWidget):
         self.learn_meter_btn = QPushButton("Learn Meter", objectName="pill", checkable=True)
         self.learn_meter_btn.setChecked(bool(s.learn_meter))
         self.learn_meter_btn.setToolTip(
-            "Curved-meter tip at release: under green → Early +5, in green → Excellent 0, "
-            "past green → Late −5. One learn/shot after settle. Test alone with Learn Word OFF."
+            "2K in-game curved shot-meter tip (NOT the Macro overlay bar). "
+            "Under green → Early +5; in green → Excellent 0; past green → Late −5. "
+            "One learn/shot. Test alone with Learn Word OFF. No DLL."
         )
         self.learn_meter_btn.toggled.connect(lambda on: self.set_attr("learn_meter", bool(on)))
         grade_row.addWidget(self.learn_meter_btn, 1)
@@ -3472,7 +3553,7 @@ class XboxMacroBar(QWidget):
         learn_row.addWidget(self.learn_word_btn, 1)
         self.learn_meter_btn = QPushButton("Learn Meter", objectName="pill", checkable=True)
         self.learn_meter_btn.setToolTip(
-            "Meter tip at release → Early +5 / Excellent 0 / Late −5. Test alone."
+            "2K curved shot-meter tip vs green (not Macro bar) → Early +5 / Excellent 0 / Late −5."
         )
         self.learn_meter_btn.toggled.connect(self.set_learn_meter)
         learn_row.addWidget(self.learn_meter_btn, 1)

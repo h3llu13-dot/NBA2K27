@@ -172,14 +172,38 @@ class MeterTipSyntheticTests(unittest.TestCase):
         w, h = 200, 100
 
         def paint(buf):
-            # Green window columns 80-100, white tip columns 110-130 (past = Late).
+            # Neon green window columns 80-100, white tip columns 110-130 (past = Late).
             for y in range(40, 90):
                 for x in range(80, 101):
                     i = (y * w + x) * 3
-                    buf[i:i + 3] = bytes([40, 200, 40])  # BGR green
+                    buf[i:i + 3] = bytes([40, 200, 40])  # BGR neon green
                 for x in range(110, 131):
                     i = (y * w + x) * 3
                     buf[i:i + 3] = bytes([220, 220, 220])
+
+        data = self._paint(w, h, paint)
+        g, c, d = grade_meter_tip_bgr(w, h, data, roi=[0.0, 0.0, 1.0, 1.0])
+        self.assertEqual(g, "late", msg=d)
+        self.assertGreaterEqual(c, 0.50)
+
+    def test_red_overshoot_tip_is_late(self):
+        """White fill stops in green; red tip past green must still be Late (−5 path)."""
+        w, h = 200, 100
+
+        def paint(buf):
+            for y in range(40, 90):
+                for x in range(80, 101):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([40, 200, 40])
+                # White fill only through green (would look Excellent without overshoot).
+                for x in range(70, 100):
+                    i = (y * w + x) * 3
+                    if x < 80:
+                        buf[i:i + 3] = bytes([220, 220, 220])
+                # Red/amber tip past green_hi — real 2K Late overshoot.
+                for x in range(105, 125):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([40, 90, 210])  # BGR warm red
 
         data = self._paint(w, h, paint)
         g, c, d = grade_meter_tip_bgr(w, h, data, roi=[0.0, 0.0, 1.0, 1.0])
@@ -206,36 +230,19 @@ class MeterTipSyntheticTests(unittest.TestCase):
         w, h = 200, 100
 
         def paint(buf):
-            for y in range(40, 90):
+            # Neon green on upper band (keeps contiguous green_lo..hi).
+            for y in range(40, 60):
                 for x in range(80, 101):
                     i = (y * w + x) * 3
                     buf[i:i + 3] = bytes([40, 200, 40])
-                for x in range(70, 95):
-                    i = (y * w + x) * 3
-                    # Tip overlapping green — white tip wins non-green branch only;
-                    # paint tip just inside window using cream on non-green cols.
-                    if x < 80:
-                        buf[i:i + 3] = bytes([200, 210, 220])
-
-        data = self._paint(w, h, paint)
-        # Also put tip column inside green by overwriting with fill after green...
-        # Simpler: fill tip at col 90 as white AFTER green pass — grade uses elif so
-        # re-paint tip columns as white on a second pass conceptually. Rebuild:
-        def paint2(buf):
-            for y in range(40, 90):
-                for x in range(80, 101):
-                    i = (y * w + x) * 3
-                    buf[i:i + 3] = bytes([40, 200, 40])
-            # Tip peak inside green span — but green pixels aren't fill. Put tip
-            # at columns 85-92 as white (overwrites green) so tip∈[lo,hi].
-            for y in range(40, 90):
-                for x in range(85, 93):
+            # White tip on lower band inside the same X span → Excellent.
+            for y in range(65, 90):
+                for x in range(85, 96):
                     i = (y * w + x) * 3
                     buf[i:i + 3] = bytes([230, 230, 230])
 
-        data = self._paint(w, h, paint2)
+        data = self._paint(w, h, paint)
         g, c, d = grade_meter_tip_bgr(w, h, data, roi=[0.0, 0.0, 1.0, 1.0])
-        # Tip inside green band after overwrite leaves green at 80-84 and 93-100.
         self.assertEqual(g, "excellent", msg=d)
 
 
