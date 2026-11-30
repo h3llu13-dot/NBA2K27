@@ -140,8 +140,8 @@ DEFAULT_CONFIG = {
     "learn_meter": False,      # curved-meter tip vs green at release settle → Early +5 / Excellent 0 / Late −5
     "ocr_learn": False,        # legacy alias = learn_word OR learn_meter (kept for old configs)
     # Client-area fractions [x0, y0, x1, y1] for the timing-text ROI (center / upper-mid by default).
-    # Center upper band — timing-flash glyphs only (avoid jersey + gray UI chrome).
-    "ocr_roi": [0.32, 0.22, 0.68, 0.36],
+    # Wide enough for Early/Late flash glyphs; avoid jersey-wide chrome.
+    "ocr_roi": [0.25, 0.14, 0.75, 0.44],
     "macro_width": 520,        # Macro card width when Full settings is open (drag edge to change)
     # Extra hold for run / step-jump / contested: open-loop standing timing is too short for those anims.
     "motion_extra_ms": 140,    # added to cue when left stick engaged during the hold
@@ -218,12 +218,13 @@ def _clean_macro_width(raw):
         return 520
 
 
-# Legacy ROIs that pulled jersey red or gray UI and starved / misread flash text.
+# Legacy ROIs that pulled jersey red / gray UI or starved Late text.
 _LEGACY_OCR_ROIS = {
     (0.18, 0.2, 0.82, 0.55),
     (0.18, 0.20, 0.82, 0.55),
     (0.3, 0.18, 0.7, 0.4),
     (0.30, 0.18, 0.70, 0.40),
+    (0.32, 0.22, 0.68, 0.36),  # too tight — WinRT missed Late glyphs
 }
 
 
@@ -970,28 +971,32 @@ def sample_green_ratio(hwnd, rect=None):
 
 
 # Curved shot-meter ROI (client fractions) — lower-center where 2K meter usually sits.
-DEFAULT_METER_ROI = [0.22, 0.48, 0.78, 0.95]
+DEFAULT_METER_ROI = [0.18, 0.42, 0.82, 0.98]
 
 
 def _is_meter_fill_pixel(b, g, r):
-    """White / light fill tip of the curved meter (not the green window)."""
+    """2K curved-meter fill tip (white/cream/cyan) — never Macro purple."""
     if _is_timing_green(b, g, r):
         return False
     bright = max(r, g, b)
+    # Macro purple / magenta bar (#AA55FF-ish) — not the game meter tip.
+    if r >= 120 and b >= 120 and g <= min(r, b) - 25:
+        return False
     chroma = max(abs(r - g), abs(g - b), abs(r - b))
-    return bright >= 165 and chroma <= 50 and min(r, g, b) >= 120
+    # White / silver tip.
+    if bright >= 150 and chroma <= 55 and min(r, g, b) >= 100:
+        return True
+    # Cream / warm-white tip.
+    if r >= 150 and g >= 130 and b >= 90 and bright >= 150 and chroma <= 75:
+        return True
+    # Light cyan / blue-white tips on some 2K themes.
+    if g >= 140 and b >= 140 and r >= 90 and bright >= 150 and r <= g + 35:
+        return True
+    return False
 
 
-def grade_meter_tip(hwnd, roi=None):
-    """Grade release from curved-meter tip vs green window. PrintWindow pixels only.
-
-    tip under green → early; tip in green → excellent; tip past green → late.
-    Returns (grade, conf, detail) or (None, 0, reason).
-    """
-    cap = capture_client_bgr(hwnd)
-    if not cap:
-        return None, 0.0, "meter: capture failed"
-    width, height, data = cap
+def grade_meter_tip_bgr(width, height, data, roi=None):
+    """Grade tip vs green from raw BGR. tip under→early, in→excellent, past→late."""
     try:
         x0f, y0f, x1f, y1f = [float(v) for v in (roi or DEFAULT_METER_ROI)[:4]]
     except (TypeError, ValueError):
@@ -1001,10 +1006,11 @@ def grade_meter_tip(hwnd, roi=None):
     xa, ya = max(0, xa), max(0, ya)
     xb, yb = min(width, max(xa + 16, xb)), min(height, max(ya + 16, yb))
     cols = xb - xa
-    if cols < 16:
+    if cols < 16 or not data:
         return None, 0.0, "meter: ROI too small"
-    step_y = max(1, (yb - ya) // 48)
-    step_x = max(1, cols // 120)
+    # Fine grid — thin curved arcs need dense samples for Late tip past green.
+    step_y = max(1, (yb - ya) // 72)
+    step_x = max(1, cols // 180)
     row = width * 3
     green_w = [0] * cols
     fill_w = [0] * cols
@@ -1020,12 +1026,13 @@ def grade_meter_tip(hwnd, roi=None):
                 green_w[ci] += 1
             elif _is_meter_fill_pixel(b, g, r):
                 fill_w[ci] += 1
-    # Smooth a little so thin arcs still register.
+
     def _smooth(arr):
         out = arr[:]
         for i in range(1, len(arr) - 1):
             out[i] = arr[i - 1] + arr[i] * 2 + arr[i + 1]
         return out
+
     green_w, fill_w = _smooth(green_w), _smooth(fill_w)
     gmax = max(green_w) if green_w else 0
     fmax = max(fill_w) if fill_w else 0
@@ -1033,27 +1040,39 @@ def grade_meter_tip(hwnd, roi=None):
         return None, 0.0, "meter: no green window"
     if fmax < 2:
         return None, 0.0, "meter: no fill tip"
-    g_thresh = max(2, int(gmax * 0.28))
-    f_thresh = max(2, int(fmax * 0.28))
+    g_thresh = max(2, int(gmax * 0.22))
+    f_thresh = max(2, int(fmax * 0.22))
     g_idxs = [i for i, v in enumerate(green_w) if v >= g_thresh]
     f_idxs = [i for i, v in enumerate(fill_w) if v >= f_thresh]
     if not g_idxs or not f_idxs:
         return None, 0.0, "meter: weak green/fill"
     green_lo, green_hi = g_idxs[0], g_idxs[-1]
-    tip = f_idxs[-1]  # fill advances toward / through green (L→R on typical meter)
+    # Expand single-column green to a small window so Late/Early still grade.
+    if green_hi - green_lo < 4:
+        mid = (green_lo + green_hi) // 2
+        green_lo = max(0, mid - 4)
+        green_hi = min(cols - 1, mid + 4)
+    tip = f_idxs[-1]  # fill advances L→R through green
     span = max(8, green_hi - green_lo)
-    # Margin ~12% of green width so tip-on-edge is Excellent, not Late/Early chatter.
-    pad = max(2, int(span * 0.12))
+    pad = max(2, int(span * 0.10))
     if tip < green_lo - pad:
-        # Tip still short of green → Early
         dist = (green_lo - tip) / float(cols)
-        conf = min(0.92, 0.55 + dist * 0.8)
+        conf = min(0.95, 0.58 + dist * 0.9)
         return "early", conf, f"(meter:tip<{green_lo} green={green_lo}-{green_hi})"
     if tip > green_hi + pad:
         dist = (tip - green_hi) / float(cols)
-        conf = min(0.92, 0.55 + dist * 0.8)
+        conf = min(0.95, 0.58 + dist * 0.9)
         return "late", conf, f"(meter:tip>{green_hi} green={green_lo}-{green_hi})"
-    return "excellent", 0.88, f"(meter:tip={tip} green={green_lo}-{green_hi})"
+    return "excellent", 0.90, f"(meter:tip={tip} green={green_lo}-{green_hi})"
+
+
+def grade_meter_tip(hwnd, roi=None):
+    """Grade release from curved-meter tip vs green window. PrintWindow pixels only."""
+    cap = capture_client_bgr(hwnd)
+    if not cap:
+        return None, 0.0, "meter: capture failed"
+    width, height, data = cap
+    return grade_meter_tip_bgr(width, height, data, roi=roi)
 
 
 class MeterCue:
@@ -1139,16 +1158,12 @@ GRADE_NUDGE_S = {
     "slightly_late": -0.005,
     "late": -0.005,
 }
-# Learn floors: meter tip at release is preferred; flash is UI-only (no dial).
-OCR_METER_LEARN_MIN = 0.50  # curved-meter tip vs green after release settles
-OCR_TEXT_LEARN_MIN = 0.38   # WinRT often mid-conf — still learn Early/Late from text
-OCR_COLOR_LEARN_MIN = 0.40  # flash Early/Late (red/yellow/gray) — same floor both ways
-OCR_COLOR_EXCELLENT_MIN = 0.60  # unused for color; Excellent needs OCR text
-OCR_COLOR_LATE_MIN = 0.40   # mirror Early: flash Late (any hue) hard −5 at ≥40%
-OCR_AGREE_LEARN_MIN = 0.40  # color+text same family → learn even if either is mid
-# Jersey-wide (color:) Late still blocked; flash: red/yellow/gray OK.
-# Post-cue settle before reading tip (ignore mid-fill / mid-anim flash chatter).
-METER_LEARN_SETTLE_S = 0.10
+# Learn floors — Word = OCR text only; Meter = tip vs green. Hue never sets direction.
+OCR_METER_LEARN_MIN = 0.50  # curved-meter tip vs green after release
+OCR_TEXT_LEARN_MIN = 0.35   # WinRT mid-conf Late/Early still learnable
+OCR_AGREE_LEARN_MIN = 0.35  # text + flash presence together
+# Tip freezes at release then fades — sample this long; last good tip wins (no mid-fill bounce).
+METER_LEARN_WINDOW_S = 0.38
 
 
 def _grade_family(grade):
@@ -1167,28 +1182,24 @@ def _grade_family(grade):
 def fuse_timing_grade(text_hit, color_hit):
     """Merge OCR text + flash presence. Returns (grade, conf, text, source).
 
-    text_hit / color_hit: (grade, conf, detail) or (None, 0, "").
     Direction comes from OCR text only. Flash hue (red/yellow/gray) never invents
-    Early/Late — that mis-graded Late yellow as Early and raised the dial.
+    Early/Late — Late yellow was mis-mapped Early (+5) in older builds.
     """
     tg, tc, tt = text_hit if text_hit else (None, 0.0, "")
-    cg, cc, ct = color_hit if color_hit else (None, 0.0, "")
+    _cg, cc, ct = color_hit if color_hit else (None, 0.0, "")
     flash_ct = (ct or "").startswith("(flash:")
     flash_present = flash_ct and cc >= 0.30
-    # Text Early/Late is the only word-learn direction.
     if tg and _grade_family(tg) in ("early", "late", "excellent"):
         if flash_present and _grade_family(tg) in ("early", "late"):
             conf = min(0.95, max(tc, cc) + 0.08)
             return tg, conf, f"{tt}+{ct}", "agree"
         if tc >= OCR_TEXT_LEARN_MIN:
             return tg, tc, tt, "text"
-        if flash_present and tc >= 0.30:
+        if flash_present and tc >= 0.28:
             return tg, max(tc, cc or 0.0), f"{tt}+{ct}", "text"
         return tg, tc, tt, "text-weak"
-    # Hue alone: no grade (prevents Late→Early dial rise).
-    if cg and _grade_family(cg) in ("early", "late", "excellent"):
-        return None, 0.0, ct or "", "hue-blocked"
-    return None, 0.0, (ct if flash_present else ""), "none"
+    # Hue alone: no grade.
+    return None, 0.0, (ct if flash_present else ""), "hue-blocked" if flash_present else "none"
 
 
 def crop_bgr_roi(width, height, data, roi):
@@ -1247,43 +1258,59 @@ def bgr_to_bmp24(width, height, bgr):
     return header + pixels
 
 
-def contrast_flash_bgr(width, height, bgr):
-    """Force bright flash pixels to white on black — helps WinRT read 2K timing text."""
+def contrast_flash_bgr(width, height, bgr, threshold=130):
+    """Force bright flash pixels to white on black — helps WinRT read yellow Late/Early."""
     out = bytearray(len(bgr))
     for i in range(0, len(bgr), 3):
         b, g, r = bgr[i] & 0xFF, bgr[i + 1] & 0xFF, bgr[i + 2] & 0xFF
-        if max(r, g, b) >= 155:
+        if max(r, g, b) >= threshold:
             out[i:i + 3] = b"\xff\xff\xff"
         else:
             out[i:i + 3] = b"\x00\x00\x00"
     return bytes(out)
 
 
-def upscale2_bgr(width, height, bgr):
-    """Nearest-neighbor 2× upscale (no Pillow) so OCR sees larger glyphs."""
-    ow, oh = width * 2, height * 2
+def invert_bgr(bgr):
+    """Invert BGR bytes (yellow-on-dark → dark-on-light for WinRT)."""
+    out = bytearray(len(bgr))
+    for i, v in enumerate(bgr):
+        out[i] = 255 - (v & 0xFF)
+    return bytes(out)
+
+
+def upscale_bgr(width, height, bgr, scale=2):
+    """Nearest-neighbor upscale (no Pillow) so OCR sees larger glyphs."""
+    scale = max(2, int(scale))
+    ow, oh = width * scale, height * scale
     out = bytearray(ow * oh * 3)
     row = width * 3
     for y in range(height):
         for x in range(width):
             i = y * row + x * 3
             pix = bgr[i:i + 3]
-            for dy in (0, 1):
-                base = ((y * 2 + dy) * ow + x * 2) * 3
-                out[base:base + 3] = pix
-                out[base + 3:base + 6] = pix
+            for dy in range(scale):
+                base = ((y * scale + dy) * ow + x * scale) * 3
+                for dx in range(scale):
+                    o = base + dx * 3
+                    out[o:o + 3] = pix
     return ow, oh, bytes(out)
 
 
 def ocr_timing_text(width, height, bgr):
-    """Run WinRT OCR on raw + contrast/upscaled variants; return best (text, grade, conf)."""
+    """Run WinRT OCR on raw + contrast/upscale/invert variants; best (text, grade, conf)."""
     if not _winrt_ocr_available() or width < 8 or height < 8:
         return "", None, 0.0
     variants = [(width, height, bgr)]
     try:
-        variants.append((width, height, contrast_flash_bgr(width, height, bgr)))
-        uw, uh, ub = upscale2_bgr(width, height, contrast_flash_bgr(width, height, bgr))
+        c130 = contrast_flash_bgr(width, height, bgr, 130)
+        c155 = contrast_flash_bgr(width, height, bgr, 155)
+        variants.append((width, height, c130))
+        variants.append((width, height, c155))
+        variants.append((width, height, invert_bgr(c130)))
+        uw, uh, ub = upscale_bgr(width, height, c130, 2)
         variants.append((uw, uh, ub))
+        uw3, uh3, ub3 = upscale_bgr(width, height, c130, 3)
+        variants.append((uw3, uh3, ub3))
     except Exception:
         pass
     best_text, best_grade, best_conf = "", None, 0.0
@@ -1292,6 +1319,8 @@ def ocr_timing_text(width, height, bgr):
             text = winrt_ocr_bmp_sync(bgr_to_bmp24(w, h, pix))
         except Exception:
             continue
+        if text and not best_text:
+            best_text = text  # keep raw even when ungraded (debug)
         grade, conf = parse_timing_grade(text)
         if grade and conf > best_conf:
             best_text, best_grade, best_conf = text, grade, conf
@@ -1301,36 +1330,40 @@ def ocr_timing_text(width, height, bgr):
 
 
 def parse_timing_grade(text):
-    """Map OCR text → (grade_key, confidence) or (None, 0)."""
+    """Map OCR text → (grade_key, confidence) or (None, 0). Never from hue."""
     if not text:
         return None, 0.0
     raw = text.strip()
-    t = re.sub(r"[^a-z ]+", " ", raw.lower())
+    t = re.sub(r"[^a-z0-9 ]+", " ", raw.lower())
     t = re.sub(r"\s+", " ", t).strip()
-    # Common OCR slips on 2K flash fonts.
-    t = (t.replace("earlh", "early").replace("excelent", "excellent")
-         .replace("exceilent", "excellent").replace("excell ent", "excellent")
+    # Common OCR slips on 2K flash fonts (Late is the usual miss).
+    t = (
+        t.replace("earlh", "early").replace("eariy", "early").replace("eariy", "early")
+         .replace("excelent", "excellent").replace("exceilent", "excellent")
+         .replace("excell ent", "excellent").replace("excellel", "excellent")
          .replace("sljghtly", "slightly").replace("slightiy", "slightly")
-         .replace("1ate", "late").replace("Iate", "late"))
+         .replace("1ate", "late").replace("iate", "late").replace("l ate", "late")
+         .replace("lote", "late").replace("Iate", "late").replace("lat e", "late")
+         .replace("latte", "late").replace("latc", "late")
+    )
     compact = t.replace(" ", "")
     if "slightly" in t and "early" in t:
         return "slightly_early", 0.88
     if "slightly" in t and "late" in t:
         return "slightly_late", 0.88
-    # Partial "Excell" / "Excellel" from WinRT still counts as Excellent.
     if "excellent" in t or "perfect" in t or compact.startswith("excell"):
         return "excellent", 0.92 if "excellent" in compact or "perfect" in compact else 0.80
     if re.search(r"\bearly\b", t):
         return "early", 0.82
     if re.search(r"\blate\b", t):
         return "late", 0.82
-    # Loose contains as last resort (moderate confidence — still learnable ≥38%).
     if "excell" in compact:
         return "excellent", 0.75
     if "early" in t or re.search(r"\bear+l", t) or "earl" in compact:
-        return "early", 0.45 if "early" not in t else 0.62
-    if "late" in t or re.search(r"\blat+e?\b", t) or compact.endswith("late") or "iate" in compact:
-        return "late", 0.45 if "late" not in t else 0.62
+        return "early", 0.62 if "early" in t or "earl" in compact else 0.45
+    # Late: word, trailing, or OCR "iate"/"l4te" style slips already normalized.
+    if "late" in compact or re.search(r"\blat+e?\b", t) or compact.endswith("late"):
+        return "late", 0.62 if "late" in compact else 0.45
     return None, 0.0
 
 
@@ -1434,9 +1467,9 @@ def winrt_ocr_bmp_sync(bmp_bytes):
 class TimingFlashOCR:
     """Post-release grade Learn. Never triggers release.
 
-    Learn Meter: tip vs green after settle (under→Early +5, in→Excellent 0, past→Late −5).
-    Learn Word: OCR Early/Late text (flash hue never invents direction).
-    One ocr_grade emit per arm; debounce one learn/shot in AdaptiveLearner.
+    Learn Meter: tip vs green in a short post-release window (last tip wins).
+    Learn Word: OCR Early/Late/Excellent text only (hue never invents direction).
+    One ocr_grade emit per arm; AdaptiveLearner debounces one learn/shot.
     """
 
     def __init__(self):
@@ -1473,7 +1506,10 @@ class TimingFlashOCR:
                 modes.append("word")
             self.detail = f"learn armed ({'+'.join(modes) or 'none'})"
             gen = self._gen
-        debug_log(f"OCR arm modes={modes} settle={METER_LEARN_SETTLE_S:.2f}s")
+        debug_log(
+            f"OCR arm modes={modes} meter_window={METER_LEARN_WINDOW_S:.2f}s "
+            f"(word=text-only, meter=tip-vs-green)"
+        )
         return gen
 
     def stop(self):
@@ -1503,46 +1539,43 @@ class TimingFlashOCR:
                 pass
 
     def _sample_meter(self, gen):
-        """Tip vs green after settle. Returns (grade, conf, detail) or (None,0,'')."""
-        time.sleep(METER_LEARN_SETTLE_S)
-        votes = {}
-        best = (None, 0.0, "")
-        for _ in range(4):
+        """Tip vs green while meter still visible. Last good tip = settle (no mid-fill bounce)."""
+        last_good = (None, 0.0, "")
+        deadline = time.perf_counter() + METER_LEARN_WINDOW_S
+        while time.perf_counter() < deadline:
             with self._lock:
                 if not self._want or self._gen != gen:
                     return None, 0.0, ""
                 hwnd = GAME_TARGET.get("hwnd")
             if not hwnd:
                 self.detail = "meter: no game window"
-                time.sleep(0.04)
+                time.sleep(0.025)
                 continue
             g, c, d = grade_meter_tip(hwnd)
             if g:
-                votes[g] = votes.get(g, 0) + 1
-                if c >= best[1]:
-                    best = (g, c, d)
+                # Always keep the latest tip — fill freezes at release, then fades.
+                last_good = (g, c, d)
                 self.detail = f"meter {GRADE_LABELS.get(g, g)} {c:.0%} {d}"
                 debug_log(self.detail)
-                if g in ("early", "late") and c >= OCR_METER_LEARN_MIN:
-                    break
-                if g == "excellent" and votes.get("excellent", 0) >= 2:
-                    break
             else:
                 self.detail = d or "meter: scanning tip…"
-            time.sleep(0.04)
-        if votes:
-            maj = max(votes, key=votes.get)
-            if votes[maj] >= 2 or best[0] is None:
-                conf = best[1] if best[0] == maj else max(best[1], 0.62)
-                detail = best[2] if best[0] == maj else f"(meter:consensus={maj})"
-                best = (maj, conf, detail)
-        return best
+                if last_good[0] and "no green" in (d or ""):
+                    # Green vanished after a good tip — settle on last tip.
+                    break
+            time.sleep(0.025)
+        if last_good[0]:
+            debug_log(
+                f"learn meter settle: {GRADE_LABELS.get(last_good[0], last_good[0])} "
+                f"{last_good[1]:.0%} {last_good[2]}"
+            )
+        return last_good
 
     def _sample_word(self, gen, roi):
-        """OCR Early/Late text (+ flash presence). One short poll; hue never sets direction."""
+        """OCR Early/Late/Excellent text. Flash hue = presence only, never direction."""
         best_text = (None, 0.0, "")
-        best_flash = (None, 0.0, "")  # grade always None; conf+detail = flash presence
-        deadline = time.perf_counter() + 1.20
+        best_flash = (None, 0.0, "")
+        raw_seen = ""
+        deadline = time.perf_counter() + 1.40
         while time.perf_counter() < deadline:
             with self._lock:
                 if not self._want or self._gen != gen:
@@ -1551,36 +1584,46 @@ class TimingFlashOCR:
                 roi = list(self._roi)
             if not hwnd:
                 self.detail = "word: no game window"
-                time.sleep(0.07)
+                time.sleep(0.06)
                 continue
             cap = capture_client_bgr(hwnd)
             if not cap:
                 self.detail = "word: capture failed"
-                time.sleep(0.07)
+                time.sleep(0.06)
                 continue
             width, height, data = cap
             cw, ch, crop = crop_bgr_roi(width, height, data, roi)
             if cw < 16 or ch < 12:
                 self.detail = "word: ROI too small"
-                time.sleep(0.07)
+                time.sleep(0.06)
                 continue
             fw, fh, flash = crop_flash_core(cw, ch, crop)
             _cg, c_conf, c_name = color_grade_flash(fw, fh, flash)
+            if not c_name:
+                _cg, c_conf, c_name = color_grade_flash(cw, ch, crop)
             if c_name and c_conf > best_flash[1]:
                 best_flash = (None, c_conf, f"(flash:{c_name})")
                 self.detail = f"word flash:{c_name} {c_conf:.0%} (hue≠grade)"
+                debug_log(self.detail)
             text, grade, conf = "", None, 0.0
             if self.backend == "winrt":
                 try:
-                    text, grade, conf = ocr_timing_text(fw, fh, flash)
-                    if not grade:
-                        t2, g2, c2 = ocr_timing_text(cw, ch, crop)
+                    # Full crop first (Late glyphs often clipped by flash-core).
+                    text, grade, conf = ocr_timing_text(cw, ch, crop)
+                    if text:
+                        raw_seen = text
+                    if not grade or conf < 0.70:
+                        t2, g2, c2 = ocr_timing_text(fw, fh, flash)
+                        if t2 and (not raw_seen or len(t2) > len(raw_seen)):
+                            raw_seen = t2
                         if g2 and c2 > conf:
                             text, grade, conf = t2, g2, c2
                 except Exception as exc:
                     text, grade, conf = "", None, 0.0
                     self.detail = f"word OCR error: {type(exc).__name__}"
                     debug_log(self.detail)
+            if text and not grade:
+                debug_log(f"word OCR raw={text!r} (ungraded)")
             if grade is not None and text and conf > best_text[1]:
                 best_text = (grade, conf, text)
                 self.detail = (
@@ -1588,15 +1631,21 @@ class TimingFlashOCR:
                     f"{conf:.0%} text={text!r}"
                 )
                 debug_log(self.detail)
-                if conf >= 0.80:
+                if conf >= 0.78:
                     break
-                if conf >= 0.55 and best_flash[2]:
+                if conf >= 0.50 and best_flash[2]:
                     break
-            time.sleep(0.07)
+            # Keep polling while flash is up — Late text often lands a beat later.
+            time.sleep(0.05 if best_flash[2] else 0.07)
         grade, conf, text, src = fuse_timing_grade(best_text, best_flash)
         if grade:
+            debug_log(f"learn word fuse src={src} grade={grade} conf={conf:.0%}")
             return grade, conf, text if text else best_text[2]
-        return None, 0.0, self.detail or "word: no Early/Late text"
+        why = self.detail or "word: no Early/Late text"
+        if best_flash[2] and not best_text[0]:
+            why = f"word: hue-only blocked {best_flash[2]} raw={raw_seen!r}"
+            debug_log(why)
+        return None, 0.0, why
 
     def _loop(self):
         while True:
@@ -1608,14 +1657,17 @@ class TimingFlashOCR:
                 time.sleep(0.05)
                 continue
             best = (None, 0.0, "")
-            # Meter first when enabled (settle tip; ignore mid-anim flash chatter).
-            if learn_meter:
+            # Paths are independent: when both ON, meter grades alone; word alone when meter off.
+            if learn_meter and not learn_word:
                 best = self._sample_meter(gen)
-            # Word only when enabled AND meter did not already grade (test alone, or fallback).
-            if learn_word and not best[0]:
-                if not learn_meter:
-                    time.sleep(0.08)  # brief post-cue settle before flash text
+            elif learn_word and not learn_meter:
+                time.sleep(0.06)  # brief post-cue settle before flash text
                 best = self._sample_word(gen, roi)
+            elif learn_meter and learn_word:
+                # Prefer meter tip; fall back to word only if tip missing.
+                best = self._sample_meter(gen)
+                if not best[0]:
+                    best = self._sample_word(gen, roi)
             with self._lock:
                 still = self._want and self._gen == gen
                 self._want = False
@@ -1694,94 +1746,87 @@ class AdaptiveLearner:
     def observe_grade(self, settings, cfg, grade, confidence=0.0, text=""):
         """Nudge from Learn Word (OCR text) or Learn Meter (tip). Never the release trigger.
 
-        Hard rules (always):
-        - Early → +5 ms only. Late → −5 ms only. Excellent → 0.
-        - Hue never invents Early/Late (Late yellow must not become +5).
-        - One learn per shot after release settles.
+        Hard rules:
+        - Early → +5 ms. Late → −5 ms. Excellent → 0.
+        - Word: OCR text only — hue never invents Early/Late.
+        - Meter: tip vs green only — not Macro purple bar.
+        - One learn per shot (no mid-fill bounce).
         """
         learn_word = bool(getattr(settings, "learn_word", False))
         learn_meter = bool(getattr(settings, "learn_meter", False))
         if not learn_word and not learn_meter:
             return False
         if self._learned_shot == self._shot_id:
-            self.note = "ocr learn: debounce (one per shot)"
+            self.note = "learn: debounce (one per shot)"
             debug_log(self.note)
             return False
+
         raw = (text or "").strip()
         is_meter = raw.startswith("(meter:")
-        is_flash = "(flash:" in raw
-        # Gate source to the matching toggle (test each alone).
-        if is_meter and not learn_meter:
-            self.note = "ocr learn: meter grade ignored (Learn Meter off)"
-            return False
-        if not is_meter and not learn_word:
-            self.note = "ocr learn: word grade ignored (Learn Word off)"
-            return False
-        # Remap from OCR *words* in raw text only (not from grade key / hue tags).
-        raw_l = raw.lower()
-        if re.search(r"\bearly\b", raw_l) or "slightly early" in raw_l:
-            grade = "slightly_early" if "slightly" in raw_l else "early"
-        elif re.search(r"\blate\b", raw_l) or "slightly late" in raw_l:
-            grade = "slightly_late" if "slightly" in raw_l else "late"
-        if not grade or grade not in GRADE_NUDGE_S:
-            self.note = "ocr learn: no grade"
-            return False
-        flash_hue = ""
-        m = re.search(r"\(flash:([a-z]+)\)", raw_l)
-        if m:
-            flash_hue = m.group(1)
+
         if is_meter:
+            if not learn_meter:
+                self.note = "learn meter: ignored (Learn Meter off)"
+                debug_log(self.note)
+                return False
             kind = "meter"
             need = OCR_METER_LEARN_MIN
-        elif is_flash and ("+" in raw or raw.startswith("(") is False):
-            kind = "agree" if "+" in raw else "text"
-            need = OCR_AGREE_LEARN_MIN if kind == "agree" else OCR_TEXT_LEARN_MIN
+            fam = _grade_family(grade)
         else:
-            kind = "text"
-            need = OCR_TEXT_LEARN_MIN
+            if not learn_word:
+                self.note = "learn word: ignored (Learn Word off)"
+                debug_log(self.note)
+                return False
+            kind = "word"
+            need = OCR_AGREE_LEARN_MIN if "+" in raw and "(flash:" in raw else OCR_TEXT_LEARN_MIN
+            # Direction ONLY from OCR words — never flash:/hue-only tags.
             if not raw or raw.startswith("(flash:"):
-                # Hue-only / flash-only — no direction (prevents Late→+5).
                 self.note = (
-                    f"ocr learn: hue-only blocked"
-                    f"{('/' + flash_hue) if flash_hue else ''} — need Early/Late text"
+                    f"learn word: hue-only blocked — need Early/Late text "
+                    f"({raw or 'empty'})"
                 )
                 debug_log(self.note)
                 return False
-        fam = _grade_family(grade)
-        # Authoritative family from grade key after text remap.
-        if fam == "early":
-            is_early, is_late = True, False
-            grade = "slightly_early" if grade == "slightly_early" else "early"
-        elif fam == "late":
-            is_early, is_late = False, True
-            grade = "slightly_late" if grade == "slightly_late" else "late"
-        elif fam == "excellent":
-            is_early, is_late = False, False
-        else:
-            self.note = f"ocr learn: unknown grade {grade}"
+            word_part = re.sub(r"\(flash:[a-z]+\)", " ", raw.lower())
+            word_part = re.sub(r"\s+", " ", word_part).strip()
+            if re.search(r"\bearly\b", word_part) or "slightly early" in word_part:
+                grade = "slightly_early" if "slightly" in word_part else "early"
+            elif re.search(r"\blate\b", word_part) or "slightly late" in word_part:
+                grade = "slightly_late" if "slightly" in word_part else "late"
+            elif "excellent" in word_part or "perfect" in word_part or "excell" in word_part.replace(" ", ""):
+                grade = "excellent"
+            elif grade not in GRADE_NUDGE_S:
+                self.note = f"learn word: no Early/Late text in {raw!r}"
+                debug_log(self.note)
+                return False
+            fam = _grade_family(grade)
+
+        if fam not in ("early", "late", "excellent"):
+            self.note = f"learn {kind}: no grade"
+            debug_log(self.note)
             return False
         if confidence < need:
             self.note = (
-                f"ocr learn: low conf {confidence:.0%} "
-                f"({GRADE_LABELS.get(grade, grade)} {kind}"
-                f"{'/' + flash_hue if flash_hue else ''}) — need ≥{need:.0%}"
+                f"learn {kind}: low conf {confidence:.0%} "
+                f"({GRADE_LABELS.get(grade, grade)}) — need ≥{need:.0%}"
             )
             debug_log(self.note)
             return False
-        # Consume shot slot even for Excellent so a second path cannot double-nudge.
+
+        # Consume shot even for Excellent — blocks a second path / mid-fill bounce.
         self._learned_shot = self._shot_id
-        # Hard sign lock: Early always +5; Late always −5; never invert.
-        if is_early:
-            step = 0.005
-        elif is_late:
-            step = -0.005
+        if fam == "early":
+            step, label = 0.005, "Early"
+        elif fam == "late":
+            step, label = -0.005, "Late"
         else:
-            step = 0.0
-        label = GRADE_LABELS.get(grade, grade)
+            step, label = 0.0, "Excellent"
+
         if abs(step) < 0.001:
-            self.note = f"ocr: {label} ({confidence:.0%} {kind}) — no change"
+            self.note = f"learn {kind}: {label} → 0 ms ({confidence:.0%})"
             debug_log(self.note)
             return False
+
         old = settings.release
         settings.release = round(min(2.0, max(0.20, settings.release + step)), 3)
         settings.archetype = "custom"
@@ -1789,10 +1834,9 @@ class AdaptiveLearner:
         cfg["archetype"] = "custom"
         settings.sync_target()
         self.shots += 1
-        hue_bit = f"/{flash_hue}" if flash_hue else ""
         self.note = (
-            f"ocr learn #{self.shots}: {old:.3f}→{settings.release:.3f}s "
-            f"nudge {step * 1000:+.0f} ms ({label}) [{kind}{hue_bit} {confidence:.0%}]"
+            f"learn {kind}: {label} → {step * 1000:+.0f} ms "
+            f"#{self.shots} {old:.3f}→{settings.release:.3f}s [{confidence:.0%}]"
         )
         debug_log(self.note)
         return True
@@ -2292,14 +2336,14 @@ def on_color(hex_color):
 
 
 # --------------------------------------------------------------------------- HUD layer
-def _learn_nudge_label(grade, applied):
-    """OCR Learn delta for on-screen cue: +5 ms / −5 ms / — (no dial PERFECT)."""
-    if not applied:
-        return "—"
+def _learn_nudge_label(grade, applied=False):
+    """Overlay Learn delta from grade: +5 / −5 / 0 ms (never fake PERFECT)."""
     if grade in ("early", "slightly_early"):
         return "+5 ms"
     if grade in ("late", "slightly_late"):
         return "−5 ms"
+    if grade == "excellent":
+        return "0 ms"
     return "—"
 
 
@@ -2332,7 +2376,7 @@ class Hud(QWidget):
         self.demo = on
         if on:
             self.ocr_label = "Excellent"
-            self.ocr_nudge = "—"
+            self.ocr_nudge = "0 ms"
         self.update()
 
     def show_toast(self, text, color):
@@ -3180,7 +3224,10 @@ class Panel(QWidget):
 
     def show_ocr_grade(self, grade, confidence, text=""):
         """Update Last/OCR/HUD after post-release timing-flash OCR."""
-        changed = LEARNER.observe_grade(self.s, self.cfg, grade, confidence, text=text)
+        # Only learn when a real grade arrived — failure detail strings are not OCR text.
+        changed = False
+        if grade:
+            changed = LEARNER.observe_grade(self.s, self.cfg, grade, confidence, text=text)
         nudge = _learn_nudge_label(grade, changed)
         if grade and grade in GRADE_LABELS:
             label = GRADE_LABELS[grade]

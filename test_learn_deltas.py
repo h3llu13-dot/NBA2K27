@@ -1,0 +1,243 @@
+"""Unit tests: Learn Word / Learn Meter Early=+5 Late=−5 Excellent=0. No hue invent."""
+
+from __future__ import annotations
+
+import os
+import unittest
+
+# Preview flag is harmless on Windows; keeps non-Win CI from needing a pad.
+os.environ.setdefault("SHOT_TIMER_PREVIEW", "1")
+
+from shot_timer import (  # noqa: E402
+    AdaptiveLearner,
+    GRADE_NUDGE_S,
+    Settings,
+    _grade_family,
+    _learn_nudge_label,
+    fuse_timing_grade,
+    grade_meter_tip_bgr,
+    parse_timing_grade,
+)
+
+
+def _settings(release=0.500, learn_word=False, learn_meter=False):
+    cfg = {
+        "release": release,
+        "button": "X",
+        "offset_ms": 0,
+        "sound": False,
+        "flash": False,
+        "hold_ms": 80,
+        "enabled": True,
+        "archetype": "custom",
+        "animation_speed": 1.0,
+        "auto_release": True,
+        "xbox_macro": True,
+        "keyboard_shoot": "X",
+        "cue_mode": "timer",
+        "adaptive_learn": False,
+        "learn_word": learn_word,
+        "learn_meter": learn_meter,
+        "ocr_learn": learn_word or learn_meter,
+        "ocr_roi": [0.25, 0.14, 0.75, 0.44],
+        "motion_extra_ms": 140,
+        "contested_hold": False,
+    }
+    return Settings(cfg), cfg
+
+
+class ParseTimingGradeTests(unittest.TestCase):
+    def test_early_late_excellent(self):
+        self.assertEqual(parse_timing_grade("Early")[0], "early")
+        self.assertEqual(parse_timing_grade("LATE")[0], "late")
+        self.assertEqual(parse_timing_grade("Excellent")[0], "excellent")
+        self.assertEqual(parse_timing_grade("Slightly Late")[0], "slightly_late")
+
+    def test_late_ocr_slips(self):
+        self.assertEqual(parse_timing_grade("Iate")[0], "late")
+        self.assertEqual(parse_timing_grade("1ate")[0], "late")
+        self.assertEqual(parse_timing_grade("Lat e")[0], "late")
+
+    def test_nudge_table_signs(self):
+        self.assertEqual(GRADE_NUDGE_S["early"], 0.005)
+        self.assertEqual(GRADE_NUDGE_S["late"], -0.005)
+        self.assertEqual(GRADE_NUDGE_S["excellent"], 0.0)
+        self.assertEqual(_learn_nudge_label("early"), "+5 ms")
+        self.assertEqual(_learn_nudge_label("late"), "−5 ms")
+        self.assertEqual(_learn_nudge_label("excellent"), "0 ms")
+
+
+class FuseHueBlockedTests(unittest.TestCase):
+    def test_hue_alone_never_grades(self):
+        # Old bug: yellow flash invented Early (+5) while Late was on screen.
+        g, c, t, src = fuse_timing_grade((None, 0.0, ""), (None, 0.90, "(flash:yellow)"))
+        self.assertIsNone(g)
+        self.assertEqual(src, "hue-blocked")
+
+    def test_text_late_with_flash(self):
+        g, c, t, src = fuse_timing_grade(
+            ("late", 0.70, "Late"), (None, 0.88, "(flash:yellow)")
+        )
+        self.assertEqual(_grade_family(g), "late")
+        self.assertIn(src, ("agree", "text"))
+
+
+class LearnWordDeltaTests(unittest.TestCase):
+    def test_early_plus_5(self):
+        s, cfg = _settings(0.500, learn_word=True)
+        learner = AdaptiveLearner()
+        learner.begin_shot()
+        ok = learner.observe_grade(s, cfg, "early", 0.82, text="Early")
+        self.assertTrue(ok)
+        self.assertAlmostEqual(s.release, 0.505, places=3)
+        self.assertIn("learn word: Early → +5", learner.note)
+
+    def test_late_minus_5(self):
+        s, cfg = _settings(0.500, learn_word=True)
+        learner = AdaptiveLearner()
+        learner.begin_shot()
+        ok = learner.observe_grade(s, cfg, "late", 0.82, text="Late+(flash:yellow)")
+        self.assertTrue(ok)
+        self.assertAlmostEqual(s.release, 0.495, places=3)
+        self.assertIn("learn word: Late → -5", learner.note.replace("−", "-"))
+
+    def test_excellent_zero(self):
+        s, cfg = _settings(0.500, learn_word=True)
+        learner = AdaptiveLearner()
+        learner.begin_shot()
+        ok = learner.observe_grade(s, cfg, "excellent", 0.90, text="Excellent")
+        self.assertFalse(ok)
+        self.assertAlmostEqual(s.release, 0.500, places=3)
+        self.assertIn("0 ms", learner.note)
+
+    def test_hue_only_blocked(self):
+        s, cfg = _settings(0.500, learn_word=True)
+        learner = AdaptiveLearner()
+        learner.begin_shot()
+        ok = learner.observe_grade(s, cfg, "early", 0.90, text="(flash:yellow)")
+        self.assertFalse(ok)
+        self.assertAlmostEqual(s.release, 0.500, places=3)
+        self.assertIn("hue-only blocked", learner.note)
+
+    def test_one_learn_per_shot(self):
+        s, cfg = _settings(0.500, learn_word=True)
+        learner = AdaptiveLearner()
+        learner.begin_shot()
+        self.assertTrue(learner.observe_grade(s, cfg, "late", 0.82, text="Late"))
+        self.assertFalse(learner.observe_grade(s, cfg, "late", 0.82, text="Late"))
+        self.assertAlmostEqual(s.release, 0.495, places=3)
+        self.assertIn("debounce", learner.note)
+
+
+class LearnMeterDeltaTests(unittest.TestCase):
+    def test_meter_late_minus_5(self):
+        s, cfg = _settings(0.500, learn_meter=True)
+        learner = AdaptiveLearner()
+        learner.begin_shot()
+        ok = learner.observe_grade(
+            s, cfg, "late", 0.92, text="(meter:tip>120 green=80-100)"
+        )
+        self.assertTrue(ok)
+        self.assertAlmostEqual(s.release, 0.495, places=3)
+        self.assertIn("learn meter: Late → -5", learner.note.replace("−", "-"))
+
+    def test_meter_early_plus_5(self):
+        s, cfg = _settings(0.500, learn_meter=True)
+        learner = AdaptiveLearner()
+        learner.begin_shot()
+        ok = learner.observe_grade(
+            s, cfg, "early", 0.80, text="(meter:tip<60 green=80-100)"
+        )
+        self.assertTrue(ok)
+        self.assertAlmostEqual(s.release, 0.505, places=3)
+
+    def test_meter_ignored_when_word_only(self):
+        s, cfg = _settings(0.500, learn_word=True, learn_meter=False)
+        learner = AdaptiveLearner()
+        learner.begin_shot()
+        ok = learner.observe_grade(
+            s, cfg, "late", 0.92, text="(meter:tip>120 green=80-100)"
+        )
+        self.assertFalse(ok)
+        self.assertAlmostEqual(s.release, 0.500, places=3)
+
+
+class MeterTipSyntheticTests(unittest.TestCase):
+    def _paint(self, w, h, paint_fn):
+        buf = bytearray(w * h * 3)
+        paint_fn(buf)
+        return bytes(buf)
+
+    def test_tip_past_green_is_late(self):
+        w, h = 200, 100
+
+        def paint(buf):
+            # Green window columns 80-100, white tip columns 110-130 (past = Late).
+            for y in range(40, 90):
+                for x in range(80, 101):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([40, 200, 40])  # BGR green
+                for x in range(110, 131):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([220, 220, 220])
+
+        data = self._paint(w, h, paint)
+        g, c, d = grade_meter_tip_bgr(w, h, data, roi=[0.0, 0.0, 1.0, 1.0])
+        self.assertEqual(g, "late", msg=d)
+        self.assertGreaterEqual(c, 0.50)
+
+    def test_tip_under_green_is_early(self):
+        w, h = 200, 100
+
+        def paint(buf):
+            for y in range(40, 90):
+                for x in range(80, 101):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([40, 200, 40])
+                for x in range(30, 55):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([220, 220, 220])
+
+        data = self._paint(w, h, paint)
+        g, c, d = grade_meter_tip_bgr(w, h, data, roi=[0.0, 0.0, 1.0, 1.0])
+        self.assertEqual(g, "early", msg=d)
+
+    def test_tip_in_green_is_excellent(self):
+        w, h = 200, 100
+
+        def paint(buf):
+            for y in range(40, 90):
+                for x in range(80, 101):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([40, 200, 40])
+                for x in range(70, 95):
+                    i = (y * w + x) * 3
+                    # Tip overlapping green — white tip wins non-green branch only;
+                    # paint tip just inside window using cream on non-green cols.
+                    if x < 80:
+                        buf[i:i + 3] = bytes([200, 210, 220])
+
+        data = self._paint(w, h, paint)
+        # Also put tip column inside green by overwriting with fill after green...
+        # Simpler: fill tip at col 90 as white AFTER green pass — grade uses elif so
+        # re-paint tip columns as white on a second pass conceptually. Rebuild:
+        def paint2(buf):
+            for y in range(40, 90):
+                for x in range(80, 101):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([40, 200, 40])
+            # Tip peak inside green span — but green pixels aren't fill. Put tip
+            # at columns 85-92 as white (overwrites green) so tip∈[lo,hi].
+            for y in range(40, 90):
+                for x in range(85, 93):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([230, 230, 230])
+
+        data = self._paint(w, h, paint2)
+        g, c, d = grade_meter_tip_bgr(w, h, data, roi=[0.0, 0.0, 1.0, 1.0])
+        # Tip inside green band after overwrite leaves green at 80-84 and 93-100.
+        self.assertEqual(g, "excellent", msg=d)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
