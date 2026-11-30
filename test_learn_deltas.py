@@ -245,6 +245,60 @@ class MeterTipSyntheticTests(unittest.TestCase):
         g, c, d = grade_meter_tip_bgr(w, h, data, roi=[0.0, 0.0, 1.0, 1.0])
         self.assertEqual(g, "excellent", msg=d)
 
+    def test_green_colored_tip_near_window_is_excellent(self):
+        """White fill stops short; tip itself is neon — must be Excellent (0), not Early +5."""
+        w, h = 200, 100
+
+        def paint(buf):
+            for y in range(40, 90):
+                for x in range(80, 101):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([40, 200, 40])  # neon sweet spot
+                # White body ends a few px before green (tip turned green).
+                for x in range(60, 78):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([220, 220, 220])
+
+        data = self._paint(w, h, paint)
+        g, c, d = grade_meter_tip_bgr(w, h, data, roi=[0.0, 0.0, 1.0, 1.0])
+        self.assertEqual(g, "excellent", msg=d)
+
+    def test_far_right_neon_does_not_force_early(self):
+        """False neon on the far right must not make a tip-in-green shot Early."""
+        w, h = 200, 100
+
+        def paint(buf):
+            # Real sweet spot + white tip in it (perfect).
+            for y in range(40, 70):
+                for x in range(80, 101):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([40, 200, 40])
+            for y in range(55, 90):
+                for x in range(85, 96):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([230, 230, 230])
+            # Far-right decoy neon (UI / court) — stronger peak.
+            for y in range(40, 90):
+                for x in range(170, 185):
+                    i = (y * w + x) * 3
+                    buf[i:i + 3] = bytes([30, 255, 30])
+
+        data = self._paint(w, h, paint)
+        g, c, d = grade_meter_tip_bgr(w, h, data, roi=[0.0, 0.0, 1.0, 1.0])
+        self.assertEqual(g, "excellent", msg=d)
+
+    def test_meter_excellent_never_nudges_dial(self):
+        s, cfg = _settings(0.500, learn_meter=True)
+        learner = AdaptiveLearner()
+        learner.begin_shot()
+        ok = learner.observe_grade(
+            s, cfg, "excellent", 0.92, text="(meter:tip=90 green=80-100)"
+        )
+        self.assertFalse(ok)
+        self.assertAlmostEqual(s.release, 0.500, places=3)
+        self.assertIn("0 ms", learner.note)
+        self.assertIn("no nudge", learner.note)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

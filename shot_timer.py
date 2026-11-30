@@ -1087,43 +1087,59 @@ def grade_meter_tip_bgr(width, height, data, roi=None):
         return None, 0.0, "meter: no green window"
     if fmax < 2:
         return None, 0.0, "meter: no fill tip"
-    # Contiguous green cluster around the peak (reject court-wide first→last span).
-    peak = max(range(cols), key=lambda i: green_w[i])
+    f_thresh = max(2, int(fmax * 0.22))
+    f_idxs = [i for i, v in enumerate(fill_w) if v >= f_thresh]
+    if not f_idxs:
+        return None, 0.0, "meter: weak fill tip"
+    tip = f_idxs[-1]  # fill + overshoot advance L→R through / past green
+
+    # Green clusters: pick the one nearest the tip (far-right neon UI was making
+    # tip-in-green look Early and keep nudging +5 on perfects).
     g_thresh = max(2, int(gmax * 0.28))
-    green_lo = green_hi = peak
-    while green_lo > 0 and green_w[green_lo - 1] >= g_thresh:
-        green_lo -= 1
-    while green_hi < cols - 1 and green_w[green_hi + 1] >= g_thresh:
-        green_hi += 1
-    if (green_hi - green_lo) > int(cols * 0.35):
-        g_thresh = max(g_thresh + 1, int(gmax * 0.45))
+    clusters = []
+    i = 0
+    while i < cols:
+        if green_w[i] < g_thresh:
+            i += 1
+            continue
+        lo = i
+        while i < cols and green_w[i] >= g_thresh:
+            i += 1
+        hi = i - 1
+        if hi - lo > int(cols * 0.35):
+            continue  # reject court-wide grass bands
+        peak_v = max(green_w[lo:hi + 1])
+        clusters.append((lo, hi, peak_v))
+    if not clusters:
+        # Fallback: tight band around global peak.
+        peak = max(range(cols), key=lambda j: green_w[j])
         green_lo = green_hi = peak
         while green_lo > 0 and green_w[green_lo - 1] >= g_thresh:
             green_lo -= 1
         while green_hi < cols - 1 and green_w[green_hi + 1] >= g_thresh:
             green_hi += 1
-    f_thresh = max(2, int(fmax * 0.22))
-    f_idxs = [i for i, v in enumerate(fill_w) if v >= f_thresh]
-    if not f_idxs:
-        return None, 0.0, "meter: weak fill tip"
-    # Expand single-column green so Late/Early still grade.
+    else:
+        def _cluster_dist(c):
+            lo, hi, _pv = c
+            if tip < lo:
+                return lo - tip
+            if tip > hi:
+                return tip - hi
+            return 0  # tip already in this green window
+
+        # Prefer in-window / nearest; break ties toward stronger peak.
+        green_lo, green_hi, _ = min(clusters, key=lambda c: (_cluster_dist(c), -c[2]))
     if green_hi - green_lo < 4:
         mid = (green_lo + green_hi) // 2
         green_lo = max(0, mid - 4)
         green_hi = min(cols - 1, mid + 4)
-    tip = f_idxs[-1]  # fill + overshoot advance L→R through / past green
+
     span = max(8, green_hi - green_lo)
-    early_pad = max(2, int(span * 0.10))
-    # Smaller Late pad — tip just past green_hi must be Late (−5), not Excellent.
+    # Tip pixels in the sweet spot are often neon-green (not white), so white fill
+    # stops just short of green_lo — still counts as in-green Excellent (0 nudge).
+    reach_pad = max(6, int(span * 0.55), int(cols * 0.02))
     late_pad = max(1, int(span * 0.05))
-    if tip < green_lo - early_pad:
-        dist = (green_lo - tip) / float(cols)
-        conf = min(0.95, 0.58 + dist * 0.9)
-        return (
-            "early",
-            conf,
-            f"(meter:tip={tip}<{green_lo} green={green_lo}-{green_hi})",
-        )
+    # Past green → Late −5 (overshoot).
     if tip > green_hi + late_pad:
         dist = (tip - green_hi) / float(cols)
         conf = min(0.95, 0.58 + dist * 0.9)
@@ -1132,7 +1148,21 @@ def grade_meter_tip_bgr(width, height, data, roi=None):
             conf,
             f"(meter:tip={tip}>{green_hi} green={green_lo}-{green_hi})",
         )
-    return "excellent", 0.90, f"(meter:tip={tip} green={green_lo}-{green_hi})"
+    # In / reached green → Excellent 0 (never +5).
+    if tip >= green_lo - reach_pad:
+        return (
+            "excellent",
+            0.92,
+            f"(meter:tip={tip} green={green_lo}-{green_hi})",
+        )
+    # Still short of green → Early +5.
+    dist = (green_lo - tip) / float(cols)
+    conf = min(0.95, 0.58 + dist * 0.9)
+    return (
+        "early",
+        conf,
+        f"(meter:tip={tip}<{green_lo} green={green_lo}-{green_hi})",
+    )
 
 
 def grade_meter_tip(hwnd, roi=None):
@@ -1614,14 +1644,17 @@ class TimingFlashOCR:
         return int(m.group(1)) if m else -1
 
     def _sample_meter(self, gen):
-        """2K curved-meter tip vs green (not Macro bar). Farthest tip wins (Late sticks)."""
+        """2K curved-meter tip vs green (not Macro bar).
+
+        Settle rules: farthest tip wins so Late sticks; Early may upgrade to Excellent
+        when tip reaches green (perfect must be 0 nudge, never keep mid-fill +5).
+        """
         last_good = (None, 0.0, "")
         best_tip = -1
         deadline = time.perf_counter() + METER_LEARN_WINDOW_S
         while time.perf_counter() < deadline:
             with self._lock:
                 if not self._want or self._gen != gen:
-                    # Keep farthest tip if a new shot re-armed mid-window.
                     return last_good if last_good[0] else (None, 0.0, "")
                 hwnd = GAME_TARGET.get("hwnd")
             if not hwnd:
@@ -1631,16 +1664,22 @@ class TimingFlashOCR:
             g, c, d = grade_meter_tip(hwnd)
             if g:
                 tip = self._meter_tip_col(d)
-                # Farthest tip along the arc = release settle (Late past green sticks).
-                if tip >= best_tip:
-                    best_tip = tip
+                take = False
+                if tip > best_tip:
+                    take = True
+                elif tip >= best_tip - 3 and g == "excellent" and last_good[0] == "early":
+                    # Tip reached green after an Early mid-fill sample → 0 nudge.
+                    take = True
+                elif tip >= best_tip and g == "late":
+                    take = True
+                if take:
+                    best_tip = max(best_tip, tip)
                     last_good = (g, c, d)
                 self.detail = f"meter {GRADE_LABELS.get(g, g)} {c:.0%} {d}"
                 debug_log(self.detail)
             else:
                 self.detail = d or "meter: scanning tip…"
                 if last_good[0] and ("no green" in (d or "") or "no fill" in (d or "")):
-                    # Meter faded after a good tip — settle on farthest tip.
                     break
             time.sleep(0.025)
         if last_good[0]:
@@ -1895,17 +1934,15 @@ class AdaptiveLearner:
 
         # Consume shot even for Excellent — blocks a second path / mid-fill bounce.
         self._learned_shot = self._shot_id
-        if fam == "early":
-            step, label = 0.005, "Early"
-        elif fam == "late":
-            step, label = -0.005, "Late"
-        else:
-            step, label = 0.0, "Excellent"
-
-        if abs(step) < 0.001:
-            self.note = f"learn {kind}: {label} → 0 ms ({confidence:.0%})"
+        # Hard lock: in-green Excellent never nudges (no +5 / −5).
+        if fam == "excellent":
+            self.note = f"learn {kind}: Excellent → 0 ms ({confidence:.0%}) [no nudge]"
             debug_log(self.note)
             return False
+        if fam == "early":
+            step, label = 0.005, "Early"
+        else:
+            step, label = -0.005, "Late"
 
         old = settings.release
         settings.release = round(min(2.0, max(0.20, settings.release + step)), 3)
