@@ -1008,11 +1008,11 @@ GRADE_LABELS = {
 # Direct hold nudge (seconds) from OCR grade. Early → LONGER hold; Late → SHORTER.
 # Do not route through (actual−target) err / −err — that double-negation inverted the dial.
 GRADE_NUDGE_S = {
-    "early": 0.010,
+    "early": 0.005,
     "slightly_early": 0.005,
     "excellent": 0.0,
     "slightly_late": -0.005,
-    "late": -0.010,
+    "late": -0.005,
 }
 # Learn floors: text mid-conf OK; strong/mid flash color also OK (2K uses yellow/red/gray/green).
 OCR_TEXT_LEARN_MIN = 0.50
@@ -1461,8 +1461,8 @@ class AdaptiveLearner:
     def observe_grade(self, settings, cfg, grade, confidence=0.0, text=""):
         """Nudge from OCR timing flash. Requires OCR Learn ON. Never the release trigger.
 
-        Early / Slightly early → hold LONGER (+ms). Late / Slightly late → SHORTER (−ms).
-        Excellent → no change. Caps ±10 ms/shot, floor 0.20s.
+        Early / Slightly early → hold LONGER (+5 ms). Late / Slightly late → SHORTER (−5 ms).
+        Excellent → no change. Caps ±5 ms/shot, floor 0.20s.
 
         Learn sources: OCR text (≥50%), flash color alone (≥36%, yellow/red/gray/green),
         or color+text agreement (≥40%).
@@ -1501,7 +1501,7 @@ class AdaptiveLearner:
             self.note = f"ocr: {label} ({confidence:.0%} {kind}) — no change"
             debug_log(self.note)
             return False
-        step = max(-0.010, min(0.010, step))
+        step = max(-0.005, min(0.005, step))
         old = settings.release
         settings.release = round(min(2.0, max(0.20, settings.release + step)), 3)
         settings.archetype = "custom"
