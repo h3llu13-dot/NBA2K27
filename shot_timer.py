@@ -180,6 +180,9 @@ def load_config():
     cfg["cue_mode"] = mode if mode in CUE_MODES else "timer"
     cfg["adaptive_learn"] = bool(cfg.get("adaptive_learn", False))
     cfg["ocr_learn"] = bool(cfg.get("ocr_learn", False))
+    # OCR Learn owns the dial — Adaptive must not fight it (was subtracting on Early).
+    if cfg["ocr_learn"]:
+        cfg["adaptive_learn"] = False
     cfg["ocr_roi"] = _clean_ocr_roi(cfg.get("ocr_roi"))
     cfg["macro_width"] = _clean_macro_width(cfg.get("macro_width"))
     try:
@@ -1026,8 +1029,9 @@ GRADE_NUDGE_S = {
 }
 # Learn floors: text mid-conf OK; strong/mid flash color also OK (2K uses yellow/red/gray/green).
 OCR_TEXT_LEARN_MIN = 0.50
-OCR_COLOR_LEARN_MIN = 0.36   # allows Late ~39% color when dominant
+OCR_COLOR_LEARN_MIN = 0.36   # color-only Early / Excellent only (Late needs text)
 OCR_AGREE_LEARN_MIN = 0.40   # color+text same family → learn even if either is mid
+# Color-only Late is unsafe: jersey/UI red in the ROI falsely votes Late and decreases the dial.
 
 
 def _grade_family(grade):
@@ -1466,6 +1470,10 @@ class AdaptiveLearner:
         """
         if not getattr(settings, "adaptive_learn", False):
             return False
+        # OCR Learn owns the dial — Adaptive must not subtract against OCR grades.
+        if getattr(settings, "ocr_learn", False):
+            self.note = "learn: idle (OCR Learn ON — Adaptive disabled)"
+            return False
         src = (source or "hud").lower()
         # Auto cues fire at the target by design — noise must not move the dial.
         if src in ("timer", "timer-fallback", "meter", "timer-late") or src.endswith("timer"):
@@ -1483,15 +1491,21 @@ class AdaptiveLearner:
         Early / Slightly early → hold LONGER (+5 ms). Late / Slightly late → SHORTER (−5 ms).
         Excellent → no change. Caps ±5 ms/shot, floor 0.20s.
 
-        Learn sources: OCR text (≥50%), flash color alone (≥36%, yellow/red/gray/green),
-        or color+text agreement (≥40%).
+        Hard rules:
+        - Any Early signal (grade or text) → force +5 ms only (never negative).
+        - Color-only Late is ignored (jersey/UI red falsely voted Late and dropped the dial).
+        - Late −5 only when OCR text says Late (or text+color agree on Late).
         """
         if not getattr(settings, "ocr_learn", False):
             return False
+        raw = (text or "").strip()
+        blob = f"{grade or ''} {raw}".lower()
+        # Prefer text "Early" even if color fused as Late — Early can never go negative.
+        if re.search(r"\bearly\b", blob) or "slightly early" in blob:
+            grade = "early" if "slightly" not in blob else "slightly_early"
         if not grade or grade not in GRADE_NUDGE_S:
             self.note = "ocr learn: no grade"
             return False
-        raw = (text or "").strip()
         is_color = raw.startswith("(color:")
         is_agree = "+(color:" in raw or (not is_color and "(color:" in raw)
         if is_agree:
@@ -1500,6 +1514,14 @@ class AdaptiveLearner:
         elif is_color:
             need = OCR_COLOR_LEARN_MIN
             kind = "color"
+            # Color-only Late/Slightly late → do NOT nudge (false red was decreasing the dial).
+            if grade in ("late", "slightly_late"):
+                self.note = (
+                    f"ocr learn: color-only {GRADE_LABELS.get(grade, grade)} ignored "
+                    f"({confidence:.0%}) — need OCR text Late"
+                )
+                debug_log(self.note)
+                return False
         else:
             need = OCR_TEXT_LEARN_MIN
             kind = "text"
@@ -1514,19 +1536,26 @@ class AdaptiveLearner:
             )
             debug_log(self.note)
             return False
-        # Hard sign lock: Early family always +5 ms, Late family always −5 ms.
-        if grade in ("early", "slightly_early"):
+        # Hard sign lock: Early family always +5 ms (never negative). Late family −5 only with text.
+        if grade in ("early", "slightly_early") or re.search(r"\bearly\b", blob):
             step = 0.005
+            if grade not in ("early", "slightly_early"):
+                grade = "early"
         elif grade in ("late", "slightly_late"):
             step = -0.005
         else:
             step = float(GRADE_NUDGE_S.get(grade, 0.0))
+        # Final belt: Early path cannot apply a negative delta.
+        if grade in ("early", "slightly_early") and step < 0:
+            step = 0.005
         label = GRADE_LABELS.get(grade, grade)
         if abs(step) < 0.001:
             self.note = f"ocr: {label} ({confidence:.0%} {kind}) — no change"
             debug_log(self.note)
             return False
         step = max(-0.005, min(0.005, step))
+        if grade in ("early", "slightly_early"):
+            step = abs(step)  # Early → longer hold only
         old = settings.release
         settings.release = round(min(2.0, max(0.20, settings.release + step)), 3)
         settings.archetype = "custom"
@@ -2748,6 +2777,14 @@ class Panel(QWidget):
                 val = getattr(self.s, "motion_extra_ms", 140)
         setattr(self.s, key, val)
         self.cfg[key] = val
+        if key == "ocr_learn" and val:
+            # OCR owns learn — turn Adaptive off so it cannot subtract against Early.
+            self.s.adaptive_learn = False
+            self.cfg["adaptive_learn"] = False
+            if getattr(self, "learn_btn", None) is not None:
+                self.learn_btn.blockSignals(True)
+                self.learn_btn.setChecked(False)
+                self.learn_btn.blockSignals(False)
         if key in ("release", "animation_speed"):
             self.s.sync_target()
             self.show_value()
@@ -3236,6 +3273,14 @@ class XboxMacroBar(QWidget):
     def set_ocr_learn(self, on):
         self.s.ocr_learn = bool(on)
         self.cfg["ocr_learn"] = self.s.ocr_learn
+        if on:
+            # OCR owns the dial — Adaptive must not subtract while OCR Learn is ON.
+            self.s.adaptive_learn = False
+            self.cfg["adaptive_learn"] = False
+            if self.panel is not None and hasattr(self.panel, "learn_btn"):
+                self.panel.learn_btn.blockSignals(True)
+                self.panel.learn_btn.setChecked(False)
+                self.panel.learn_btn.blockSignals(False)
         save_config(self.cfg)
         self.sync()
         if self.panel is not None and hasattr(self.panel, "ocr_btn"):
