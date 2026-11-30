@@ -138,8 +138,8 @@ DEFAULT_CONFIG = {
     "adaptive_learn": False,   # nudge release from HUD early/late (+ meter vs timer when Both)
     # OCR Learn: after Auto-Release, read on-screen Early/Excellent/Late flash (feedback only — never the cue).
     "ocr_learn": False,        # OFF until proven; capture + Learn nudge from timing-flash OCR
-    # Post-shot TIMING card (top HUD / by scorebug): EXCELLENT / EARLY / LATE for Learn ±5.
-    "ocr_roi": [0.30, 0.04, 0.78, 0.28],
+    # Post-shot TIMING card (very top HUD): proven live band for TIMING EARLY|EXCELLENT|LATE.
+    "ocr_roi": [0.32, 0.00, 0.78, 0.20],
     # Extra hold for run / step-jump / contested: open-loop standing timing is too short for those anims.
     "motion_extra_ms": 140,    # added to cue when left stick engaged during the hold
     "contested_hold": False,   # when ON, always add motion_extra_ms (guarded standing / no stick)
@@ -209,7 +209,20 @@ _LEGACY_OCR_ROIS = {
     (0.28, 0.22, 0.72, 0.5),
     (0.28, 0.22, 0.72, 0.50),
     (0.32, 0.34, 0.68, 0.58),
+    # Prior top band that still sat too low / too tall vs live TIMING EARLY crops.
+    (0.3, 0.04, 0.78, 0.28),
+    (0.30, 0.04, 0.78, 0.28),
 }
+
+# Fast hunt bands when primary ROI misses — top HUD only (skip Macro strip x<0.20).
+OCR_HUNT_BANDS = (
+    [0.32, 0.00, 0.72, 0.18],
+    [0.40, 0.00, 0.80, 0.18],
+    [0.35, 0.00, 0.75, 0.20],
+    [0.28, 0.00, 0.78, 0.22],
+    [0.45, 0.00, 0.85, 0.18],
+    [0.20, 0.00, 0.88, 0.24],
+)
 
 
 def _clean_ocr_roi(raw):
@@ -1206,42 +1219,64 @@ def upscale2_bgr(width, height, bgr):
     return ow, oh, bytes(out)
 
 
-def ocr_timing_text(width, height, bgr):
-    """WinRT OCR for TIMING panel text. Raw first (proven), then contrast/upscale."""
+def ocr_timing_text_fast(width, height, bgr):
+    """Single raw WinRT pass — hunt must finish while the TIMING card is still up."""
     if not _winrt_ocr_available() or width < 8 or height < 8:
         return "", None, 0.0
-    variants = [(width, height, bgr)]
     try:
-        # Green/white TIMING glyphs on dark card — contrast is backup only.
-        variants.append((width, height, contrast_flash_bgr(width, height, bgr)))
+        text = winrt_ocr_bmp_sync(bgr_to_bmp24(width, height, bgr))
+    except Exception:
+        return "", None, 0.0
+    grade, conf = parse_timing_grade(text)
+    return text or "", grade, conf
+
+
+def ocr_timing_text(width, height, bgr):
+    """WinRT OCR for TIMING panel text. Raw first (fast path), then contrast backup."""
+    if not _winrt_ocr_available() or width < 8 or height < 8:
+        return "", None, 0.0
+    text, grade, conf = ocr_timing_text_fast(width, height, bgr)
+    if grade and conf >= 0.70:
+        return text, grade, conf
+    best_text, best_grade, best_conf = text, grade, conf
+    try:
+        c_pix = contrast_flash_bgr(width, height, bgr)
+        t2, g2, c2 = ocr_timing_text_fast(width, height, c_pix)
+        if g2 and c2 > (best_conf or 0.0):
+            return t2, g2, c2
+        if t2 and not best_text:
+            best_text = t2
     except Exception:
         pass
-    try:
-        uw, uh, ub = upscale2_bgr(width, height, bgr)
-        variants.append((uw, uh, ub))
-    except Exception:
-        pass
-    best_text, best_grade, best_conf = "", None, 0.0
-    for w, h, pix in variants:
-        try:
-            text = winrt_ocr_bmp_sync(bgr_to_bmp24(w, h, pix))
-        except Exception:
-            continue
-        grade, conf = parse_timing_grade(text)
-        if grade and conf > best_conf:
-            best_text, best_grade, best_conf = text, grade, conf
-            if conf >= 0.70:
-                return best_text, best_grade, best_conf
-        elif text and not best_text:
-            best_text = text
     return best_text, best_grade, best_conf
+
+
+def _ocr_text_is_pollution(t):
+    """True when OCR grabbed Macro/Cursor/browser chrome instead of the TIMING card."""
+    if not t:
+        return False
+    markers = (
+        "vigem", "steam input", "hidhide", "standing base", "tune roi",
+        "resolution", "contested off", "fresh agent", "pull request",
+        "ocr learn", "ocr grade", "xbox macro", "automations", "pythonw",
+        "ms late", "ms early", "shoot latched", "feeder",
+    )
+    if any(m in t for m in markers):
+        return True
+    if re.search(r"\d+\s*ms\s+(late|early)", t):
+        return True
+    # Long dumps without the TIMING label are almost never the shot-feedback card.
+    letters = re.sub(r"[^a-z]+", "", t)
+    if len(letters) > 48 and "timing" not in t:
+        return True
+    return False
 
 
 def parse_timing_grade(text):
     """Map TIMING-panel OCR text → (grade_key, confidence) or (None, 0).
 
     Prefers post-shot HUD words: EXCELLENT / EARLY / LATE (ignores TIMING / COVERAGE).
-    Never invents a grade from garbage like "i" or ".44.".
+    Never invents a grade from garbage like "i", Macro "ms late", or Cursor chat.
     """
     if not text:
         return None, 0.0
@@ -1250,10 +1285,13 @@ def parse_timing_grade(text):
     letters = re.sub(r"[^a-zA-Z]+", "", raw)
     if len(letters) < 4:
         return None, 0.0
-    t = re.sub(r"[^a-z ]+", " ", raw.lower())
-    t = re.sub(r"\s+", " ", t).strip()
+    t_full = re.sub(r"[^a-z ]+", " ", raw.lower())
+    t_full = re.sub(r"\s+", " ", t_full).strip()
+    if _ocr_text_is_pollution(t_full):
+        return None, 0.0
+    t = t_full
     # Drop HUD chrome so COVERAGE / TIMING labels do not confuse grade matching.
-    t = re.sub(r"\b(timings?|coverage|wide|open|contested)\b", " ", t)
+    t = re.sub(r"\b(timings?|coverage|wide|open|contested|semi)\b", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
     # Common OCR slips on 2K TIMING fonts.
     t = (t.replace("earlh", "early").replace("excelent", "excellent")
@@ -1428,6 +1466,32 @@ class TimingFlashOCR:
         with self._lock:
             self._want = False
 
+    def _scan_bands(self, width, height, data, bands, fast=True):
+        """OCR a list of ROI bands. fast=raw-only (hunt); else raw+contrast backup."""
+        text, grade, conf, hit_roi = "", None, 0.0, None
+        ocr_fn = ocr_timing_text_fast if fast else ocr_timing_text
+        for band in bands:
+            cw, ch, crop = crop_bgr_roi(width, height, data, band)
+            if cw < 16 or ch < 12:
+                continue
+            try:
+                t2, g2, c2 = ocr_fn(cw, ch, crop)
+            except Exception as exc:
+                self.detail = f"ocr error: {type(exc).__name__}"
+                debug_log(self.detail)
+                continue
+            if g2 and c2 > (conf or 0.0):
+                text, grade, conf, hit_roi = t2, g2, c2, list(band)
+                if conf >= 0.70:
+                    return text, grade, conf, hit_roi
+            elif t2 and not text:
+                letters = re.sub(r"[^a-zA-Z]+", "", t2 or "")
+                if len(letters) >= 4 and not _ocr_text_is_pollution(
+                    re.sub(r"[^a-z ]+", " ", (t2 or "").lower())
+                ):
+                    text = t2
+        return text, grade, conf, hit_roi
+
     def _loop(self):
         while True:
             with self._lock:
@@ -1435,17 +1499,10 @@ class TimingFlashOCR:
             if not want or events is None:
                 time.sleep(0.05)
                 continue
-            # Prefer OCR of the post-shot top TIMING card (EXCELLENT|EARLY|LATE).
-            time.sleep(0.18)  # shot-feedback card fades in near the scorebug
-            best = (None, 0.0, "")
-            deadline = time.perf_counter() + 2.2
-            # Top HUD bands (by scorebug). Full crop — do not clip with flash-core.
-            roi_bands = [
-                list(roi),
-                [0.28, 0.03, 0.78, 0.26],
-                [0.35, 0.04, 0.82, 0.24],
-                [0.18, 0.03, 0.85, 0.32],
-            ]
+            # TIMING card appears near the very top shortly after release — be fast.
+            time.sleep(0.22)
+            best = (None, 0.0, "", None)  # grade, conf, text, roi
+            deadline = time.perf_counter() + 3.0
             scans = 0
             while time.perf_counter() < deadline:
                 with self._lock:
@@ -1453,78 +1510,61 @@ class TimingFlashOCR:
                         break
                     hwnd = GAME_TARGET.get("hwnd")
                     roi = list(self._roi)
-                    roi_bands[0] = list(roi)
                 if not hwnd:
                     self.detail = "ocr: no game window"
-                    time.sleep(0.06)
+                    time.sleep(0.04)
                     continue
-                # PrintWindow-first — never let BitBlt pick Firefox/Macro over the TIMING card.
+                # PrintWindow-first — BitBlt sees Macro/Cursor and invents false Late.
                 cap = capture_game_bgr_for_ocr(hwnd)
                 if not cap:
                     self.detail = "ocr: capture failed"
-                    time.sleep(0.06)
+                    time.sleep(0.04)
                     continue
                 width, height, data = cap
-                text = ""
-                grade, conf = None, 0.0
-                text_hit = False
-                for band in roi_bands:
-                    cw, ch, crop = crop_bgr_roi(width, height, data, band)
-                    if cw < 16 or ch < 12:
-                        continue
-                    if self.backend == "winrt":
-                        try:
-                            t2, g2, c2 = ocr_timing_text(cw, ch, crop)
-                            if g2 and c2 > (conf or 0.0):
-                                text, grade, conf = t2, g2, c2
-                                text_hit = True
-                            elif t2 and not text:
-                                # Keep only plausible TIMING-ish scraps for the strip — not
-                                # browser chrome / punctuation junk that used to show as "i".
-                                letters = re.sub(r"[^a-zA-Z]+", "", t2 or "")
-                                if len(letters) >= 4:
-                                    text = t2
-                        except Exception as exc:
-                            self.detail = f"ocr error: {type(exc).__name__}"
-                            debug_log(self.detail)
-                    if text_hit and conf >= 0.70:
-                        break
-                # Color is display-only — never a Learn grade (gray chrome inverted EARLY).
-                if not text_hit and scans == 0:
-                    for band in roi_bands[:1]:
-                        cw, ch, crop = crop_bgr_roi(width, height, data, band)
-                        if cw < 16 or ch < 12:
-                            continue
-                        fw, fh, flash = crop_flash_core(cw, ch, crop)
-                        _cg, _cc, c_name = color_grade_fallback(fw, fh, flash)
-                        if c_name:
-                            debug_log(
-                                f"ocr color hint only (flash:{c_name}) — wait for TIMING text"
-                            )
-                            break
+                # 1) Primary ROI (raw-only — card fades in <2s; slow multi-variant missed it).
+                text, grade, conf, hit_roi = self._scan_bands(
+                    width, height, data, [roi], fast=True
+                )
+                # 2) Auto-locate wider top hunt if primary misses.
+                if not grade:
+                    text2, g2, c2, hit2 = self._scan_bands(
+                        width, height, data, list(OCR_HUNT_BANDS), fast=True
+                    )
+                    if g2 and c2 > (conf or 0.0):
+                        text, grade, conf, hit_roi = text2, g2, c2, hit2
+                    elif text2 and not text:
+                        text = text2
                 scans += 1
-                if text_hit and grade and conf > best[1]:
-                    best = (grade, conf, text)
+                if grade and conf > best[1]:
+                    best = (grade, conf, text, hit_roi)
                     self.detail = (
                         f"ocr {GRADE_LABELS.get(grade, grade)} "
                         f"{conf:.0%} text={text!r}"
                     )
-                    debug_log(self.detail)
+                    debug_log(self.detail + (f" roi={hit_roi}" if hit_roi else ""))
+                    # Lock onto the winning band for the next shot.
+                    if hit_roi is not None:
+                        with self._lock:
+                            self._roi = _clean_ocr_roi(hit_roi)
+                        try:
+                            events.put(("ocr_roi", list(self._roi)))
+                        except Exception:
+                            pass
                     if conf >= 0.55:
                         break
                 else:
-                    if scans == 1 or scans % 3 == 0:
+                    if scans == 1 or scans % 4 == 0:
                         mean_b = _bgr_mean_bright(width, height, data)
                         debug_log(
                             f"ocr scan#{scans} mean={mean_b:.0f} "
                             f"text={text!r} best={best[0]}"
                         )
                     self.detail = f"ocr scanning… text={text!r}"
-                time.sleep(0.07)
+                time.sleep(0.03)
             with self._lock:
                 still = self._want and self._gen == gen
                 self._want = False
-            grade, conf, text = best
+            grade, conf, text, _hit = best
             if still and grade:
                 self.last_grade = grade
                 self.last_label = GRADE_LABELS.get(grade, grade)
@@ -3346,6 +3386,13 @@ def main(argv=None):
                     hud.on_release(dur)
                     panel.show_result(dur, source=source)
                     macro.set_last(panel.last.text())
+                elif kind == "ocr_roi":
+                    # Auto-locate locked a working TIMING band — persist for next shots.
+                    cleaned = _clean_ocr_roi(val)
+                    s.ocr_roi = cleaned
+                    cfg["ocr_roi"] = cleaned
+                    save_config(cfg)
+                    debug_log(f"ocr roi locked {cleaned}")
                 elif kind == "ocr_grade":
                     if isinstance(val, tuple):
                         grade = val[0] if len(val) > 0 else None
