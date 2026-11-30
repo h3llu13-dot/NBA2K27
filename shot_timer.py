@@ -135,10 +135,10 @@ DEFAULT_CONFIG = {
     "keyboard_shoot": "X",     # keyboard KEYUP fallback when Auto-Release / macro fires
     "cue_mode": "timer",       # timer | meter | both — meter uses on-screen pixels only (no game memory)
     "adaptive_learn": False,   # nudge release from HUD early/late (+ meter vs timer when Both)
-    # Grade Learn (feedback only — never the release cue). Test each alone.
-    "learn_word": False,       # OCR flash text (Early/Late words) → ±5; hue alone never invents direction
-    "learn_meter": False,      # curved-meter tip vs green at release settle → Early +5 / Excellent 0 / Late −5
-    "ocr_learn": False,        # legacy alias = learn_word OR learn_meter (kept for old configs)
+    # ONE Learn ON (feedback only — never the release cue). Fuses Word + Meter.
+    "ocr_learn": False,        # single Learn toggle: Early +5 / Excellent 0 / Late −5
+    "learn_word": False,       # legacy mirror of ocr_learn (always equal)
+    "learn_meter": False,      # legacy mirror of ocr_learn (always equal)
     # Client-area fractions [x0, y0, x1, y1] for the timing-text ROI (center / upper-mid by default).
     # Wide enough for Early/Late flash glyphs; avoid jersey-wide chrome.
     "ocr_roi": [0.25, 0.14, 0.75, 0.44],
@@ -182,14 +182,15 @@ def load_config():
     mode = str(cfg.get("cue_mode", "timer")).lower().strip()
     cfg["cue_mode"] = mode if mode in CUE_MODES else "timer"
     cfg["adaptive_learn"] = bool(cfg.get("adaptive_learn", False))
-    # Migrate legacy ocr_learn → learn_word when new keys absent.
-    if "learn_word" not in raw and "learn_meter" not in raw:
-        cfg["learn_word"] = bool(cfg.get("ocr_learn", False))
-        cfg["learn_meter"] = False
-    else:
-        cfg["learn_word"] = bool(cfg.get("learn_word", False))
-        cfg["learn_meter"] = bool(cfg.get("learn_meter", False))
-    cfg["ocr_learn"] = bool(cfg["learn_word"] or cfg["learn_meter"])
+    # ONE Learn ON — fuse Word+Meter. Any legacy split toggle turns Learn on.
+    learn_on = bool(
+        cfg.get("ocr_learn", False)
+        or cfg.get("learn_word", False)
+        or cfg.get("learn_meter", False)
+    )
+    cfg["ocr_learn"] = learn_on
+    cfg["learn_word"] = learn_on   # legacy mirrors (always equal)
+    cfg["learn_meter"] = learn_on
     # Grade Learn owns the dial — Adaptive must not fight it.
     if cfg["ocr_learn"]:
         cfg["adaptive_learn"] = False
@@ -1301,6 +1302,54 @@ def fuse_timing_grade(text_hit, color_hit):
     return None, 0.0, (ct if flash_present else ""), "hue-blocked" if flash_present else "none"
 
 
+def fuse_learn_grade(meter_hit, word_hit):
+    """ONE Learn fuse: meter tip + OCR text. Returns (grade, conf, text, source).
+
+    Hard rules (no dial without a real fused grade):
+    - Excellent (meter in-green OR Word Excellent/Perfect) → Excellent → 0 nudge.
+    - Late: meter tip-past OR Word Late → Late → −5 (Word Late overrides false meter Early).
+    - Early: Word Early confirms; meter Early alone does NOT nudge (false Early flood).
+    - Hue never invents Early/Late.
+    """
+    mg, mc, mt = meter_hit if meter_hit else (None, 0.0, "")
+    wg, wc, wt = word_hit if word_hit else (None, 0.0, "")
+    mf, wf = _grade_family(mg), _grade_family(wg)
+    word_txt = wt if wt and not str(wt).startswith("(") else ""
+
+    # Excellent first — never nudge green/perfect (Word or tip-in-green).
+    if mf == "excellent" or wf == "excellent":
+        detail = mt if mf == "excellent" else (word_txt or "Excellent")
+        if mf == "excellent" and word_txt:
+            detail = f"{word_txt}+{mt}"
+        return "excellent", max(float(mc or 0), float(wc or 0), 0.90), detail, (
+            "meter-green" if mf == "excellent" else "word-excellent"
+        )
+
+    # Late: tip past green, or Word Late (overrides false meter Early on Late shots).
+    if mf == "late" or wf == "late":
+        if mf == "late" and wf == "late":
+            conf = min(0.95, max(float(mc or 0), float(wc or 0)) + 0.06)
+            detail = f"{word_txt}+{mt}" if word_txt else mt
+            return "late", conf, detail or mt, "fuse-agree"
+        if wf == "late":
+            # Word Late wins over meter Early — kill Early-on-Late dial rise.
+            return "late", float(wc or 0), word_txt or "Late", "word-late"
+        return "late", float(mc or 0), mt, "meter-late"
+
+    # Early: require Word Early confirm. Meter Early alone is the false +5 flood — refuse.
+    if wf == "early":
+        if mf == "early":
+            conf = min(0.95, max(float(mc or 0), float(wc or 0)) + 0.06)
+            detail = f"{word_txt}+{mt}" if mt else word_txt
+            return "early", conf, detail or word_txt, "fuse-agree"
+        return "early", float(wc or 0), word_txt or "Early", "word-early"
+    if mf == "early":
+        return None, 0.0, f"learn: refuse meter-Early alone (need Word Early) {mt}", "refuse-early"
+
+    why = mt or wt or ""
+    return None, 0.0, why, "none"
+
+
 def crop_bgr_roi(width, height, data, roi):
     """Crop tight BGR bytes to an ROI given as client fractions [x0,y0,x1,y1]."""
     x0, y0, x1, y1 = _clean_ocr_roi(roi)
@@ -1566,9 +1615,8 @@ def winrt_ocr_bmp_sync(bmp_bytes):
 class TimingFlashOCR:
     """Post-release grade Learn. Never triggers release.
 
-    Learn Meter: tip vs green in a short post-release window (last tip wins).
-    Learn Word: OCR Early/Late/Excellent text only (hue never invents direction).
-    One ocr_grade emit per arm; AdaptiveLearner debounces one learn/shot.
+    ONE Learn ON: fuse meter tip + OCR text each shot.
+    Prefer tip for Early/Late; Word confirms; tip-in-green → Excellent 0; hue never invents.
     """
 
     def __init__(self):
@@ -1583,31 +1631,25 @@ class TimingFlashOCR:
         self._want = False
         self._events = None
         self._roi = list(DEFAULT_CONFIG["ocr_roi"])
-        self._learn_word = False
-        self._learn_meter = False
+        self._learn_on = False
         self._thread = threading.Thread(target=self._loop, daemon=True, name="timing-ocr")
         self._thread.start()
 
-    def arm(self, events, roi=None, learn_word=False, learn_meter=False):
-        """Arm one grade sample after Auto-Release (word and/or meter)."""
+    def arm(self, events, roi=None, learn_word=False, learn_meter=False, learn_on=None):
+        """Arm one fused Learn sample after Auto-Release."""
+        on = bool(learn_on) if learn_on is not None else bool(learn_word or learn_meter)
         with self._lock:
             self._gen += 1
             self._want = True
             self._events = events
-            self._learn_word = bool(learn_word)
-            self._learn_meter = bool(learn_meter)
+            self._learn_on = on
             if roi is not None:
                 self._roi = _clean_ocr_roi(roi)
-            modes = []
-            if self._learn_meter:
-                modes.append("meter")
-            if self._learn_word:
-                modes.append("word")
-            self.detail = f"learn armed ({'+'.join(modes) or 'none'})"
+            self.detail = "learn armed (fuse meter+word)" if on else "learn armed (off)"
             gen = self._gen
         debug_log(
-            f"OCR arm modes={modes} meter_window={METER_LEARN_WINDOW_S:.2f}s "
-            f"(word=text-only, meter=tip-vs-green)"
+            f"OCR arm learn={'ON' if on else 'off'} fuse=meter+word "
+            f"meter_window={METER_LEARN_WINDOW_S:.2f}s"
         )
         return gen
 
@@ -1770,35 +1812,32 @@ class TimingFlashOCR:
         while True:
             with self._lock:
                 want, gen, events = self._want, self._gen, self._events
-                learn_word, learn_meter = self._learn_word, self._learn_meter
+                learn_on = self._learn_on
                 roi = list(self._roi)
             if not want or events is None:
                 time.sleep(0.05)
                 continue
             best = (None, 0.0, "")
-            # Paths are independent: when both ON, meter grades alone; word alone when meter off.
-            if learn_meter and not learn_word:
-                best = self._sample_meter(gen)
-            elif learn_word and not learn_meter:
-                time.sleep(0.06)  # brief post-cue settle before flash text
-                best = self._sample_word(gen, roi)
-            elif learn_meter and learn_word:
-                # Prefer meter tip; fall back to word only if tip missing.
-                best = self._sample_meter(gen)
-                if not best[0]:
-                    best = self._sample_word(gen, roi)
+            if learn_on:
+                # ONE Learn: always sample tip + word, then fuse (prefer tip).
+                meter = self._sample_meter(gen)
+                word = self._sample_word(gen, roi)
+                grade, conf, text, src = fuse_learn_grade(meter, word)
+                debug_log(
+                    f"learn fuse src={src} grade={grade} conf={conf:.0%} "
+                    f"meter={meter[0]} word={word[0]}"
+                )
+                if grade:
+                    best = (grade, conf, text)
+                else:
+                    best = (None, 0.0, text or "learn: no tip/text")
             with self._lock:
                 still = self._want and self._gen == gen
                 self._want = False
             if still and best[0]:
                 self._emit(events, best[0], best[1], best[2], True)
             elif still:
-                why = best[2] if best[2] else (
-                    "meter: no tip" if learn_meter and not learn_word
-                    else "word: no Early/Late text" if learn_word
-                    else "learn: nothing armed"
-                )
-                self._emit(events, None, 0.0, why, True)
+                self._emit(events, None, 0.0, best[2] or "learn: nothing armed", True)
 
 
 class AdaptiveLearner:
@@ -1863,97 +1902,123 @@ class AdaptiveLearner:
         return self._apply_step(settings, cfg, actual_s - settings.target_s, source)
 
     def observe_grade(self, settings, cfg, grade, confidence=0.0, text=""):
-        """Nudge from Learn Word (OCR text) or Learn Meter (tip). Never the release trigger.
-
-        Hard rules:
-        - Early → +5 ms. Late → −5 ms. Excellent → 0.
-        - Word: OCR text only — hue never invents Early/Late.
-        - Meter: tip vs green only — not Macro purple bar.
-        - One learn per shot (no mid-fill bounce).
-        """
-        learn_word = bool(getattr(settings, "learn_word", False))
-        learn_meter = bool(getattr(settings, "learn_meter", False))
-        if not learn_word and not learn_meter:
-            return False
+        """ONE Learn nudge. Early +5 / Excellent 0 / Late −5. Late NEVER increases dial."""
+        if not getattr(settings, "wants_grade_learn", lambda: False)():
+            if not (
+                getattr(settings, "ocr_learn", False)
+                or getattr(settings, "learn_word", False)
+                or getattr(settings, "learn_meter", False)
+            ):
+                return False
         if self._learned_shot == self._shot_id:
             self.note = "learn: debounce (one per shot)"
             debug_log(self.note)
             return False
 
         raw = (text or "").strip()
-        is_meter = raw.startswith("(meter:")
+        raw_l = raw.lower()
+        is_meter = "(meter:" in raw_l
+        kind = "fuse" if ("+" in raw and is_meter) else ("meter" if is_meter else "word")
 
-        if is_meter:
-            if not learn_meter:
-                self.note = "learn meter: ignored (Learn Meter off)"
-                debug_log(self.note)
-                return False
-            kind = "meter"
-            need = OCR_METER_LEARN_MIN
-            fam = _grade_family(grade)
-        else:
-            if not learn_word:
-                self.note = "learn word: ignored (Learn Word off)"
-                debug_log(self.note)
-                return False
-            kind = "word"
-            need = OCR_AGREE_LEARN_MIN if "+" in raw and "(flash:" in raw else OCR_TEXT_LEARN_MIN
-            # Direction ONLY from OCR words — never flash:/hue-only tags.
-            if not raw or raw.startswith("(flash:"):
-                self.note = (
-                    f"learn word: hue-only blocked — need Early/Late text "
-                    f"({raw or 'empty'})"
-                )
-                debug_log(self.note)
-                return False
-            word_part = re.sub(r"\(flash:[a-z]+\)", " ", raw.lower())
-            word_part = re.sub(r"\s+", " ", word_part).strip()
-            if re.search(r"\bearly\b", word_part) or "slightly early" in word_part:
-                grade = "slightly_early" if "slightly" in word_part else "early"
-            elif re.search(r"\blate\b", word_part) or "slightly late" in word_part:
-                grade = "slightly_late" if "slightly" in word_part else "late"
-            elif "excellent" in word_part or "perfect" in word_part or "excell" in word_part.replace(" ", ""):
-                grade = "excellent"
-            elif grade not in GRADE_NUDGE_S:
-                self.note = f"learn word: no Early/Late text in {raw!r}"
-                debug_log(self.note)
-                return False
-            fam = _grade_family(grade)
-
-        if fam not in ("early", "late", "excellent"):
-            self.note = f"learn {kind}: no grade"
+        # Hue-only never invents direction.
+        if not is_meter and (not raw or raw.startswith("(flash:")):
+            self.note = f"learn: hue-only blocked — need tip or Early/Late text ({raw or 'empty'})"
             debug_log(self.note)
             return False
-        if confidence < need:
+
+        fam = _grade_family(grade)
+        grade_was_late = grade in ("late", "slightly_late") or fam == "late"
+        grade_was_excellent = grade == "excellent" or fam == "excellent"
+        # Meter tip detail: tip past ⇒ Late; tip in green ⇒ Excellent.
+        # Never let tip< override an explicit Late/Excellent grade.
+        if is_meter:
+            if re.search(r"tip=\d+\s*>", raw_l) or re.search(r"tip>\d+", raw_l):
+                fam = "late"
+            elif (re.search(r"tip=\d+\s+green=", raw_l) or "in-green" in raw_l) and not grade_was_late:
+                fam = "excellent"
+            elif re.search(r"tip=\d+\s*<", raw_l) and not grade_was_late and not grade_was_excellent:
+                fam = "early"
+        # OCR words (never hue tags).
+        word_part = re.sub(r"\([^)]*\)", " ", raw_l)
+        if re.search(r"\blate\b", word_part) or "slightly late" in word_part:
+            fam = "late"
+            grade_was_late = True
+        elif "excellent" in word_part or "perfect" in word_part:
+            if not grade_was_late:
+                fam = "excellent"
+                grade_was_excellent = True
+        elif re.search(r"\bearly\b", word_part) or "slightly early" in word_part:
+            if not grade_was_late and not grade_was_excellent:
+                fam = "early"
+
+        # Sacred keys — never flip Late→+5 or Excellent→nudge.
+        if grade_was_late:
+            fam = "late"
+        elif grade_was_excellent:
+            fam = "excellent"
+
+        if fam not in ("early", "late", "excellent"):
+            self.note = f"learn: no grade ({raw!r})"
+            debug_log(self.note)
+            return False
+
+        # Kill meter-Early alone (false +5 on Late/Excellent). Need Word Early.
+        if fam == "early" and is_meter and not re.search(r"\bearly\b", word_part):
             self.note = (
-                f"learn {kind}: low conf {confidence:.0%} "
-                f"({GRADE_LABELS.get(grade, grade)}) — need ≥{need:.0%}"
+                f"learn: refuse meter-Early alone (need Word Early) [{confidence:.0%}] {raw}"
             )
             debug_log(self.note)
             return False
 
-        # Consume shot even for Excellent — blocks a second path / mid-fill bounce.
-        self._learned_shot = self._shot_id
-        # Hard lock: in-green Excellent never nudges (no +5 / −5).
-        if fam == "excellent":
-            self.note = f"learn {kind}: Excellent → 0 ms ({confidence:.0%}) [no nudge]"
+        need = OCR_METER_LEARN_MIN if (is_meter and fam == "late") else OCR_TEXT_LEARN_MIN
+        if fam == "early":
+            need = OCR_TEXT_LEARN_MIN  # Early always needs Word-confirm path
+        if confidence < need and fam != "excellent":
+            self.note = (
+                f"learn: low conf {confidence:.0%} ({fam}) — need ≥{need:.0%}"
+            )
             debug_log(self.note)
             return False
-        if fam == "early":
+
+        self._learned_shot = self._shot_id
+
+        # HARD SIGN LOCK
+        # Excellent → delta MUST be 0 (never +/−).
+        if fam == "excellent" or grade_was_excellent:
+            self.note = f"learn: Excellent → 0 ms ({confidence:.0%}) [HARD-BLOCK no nudge]"
+            debug_log(self.note)
+            return False
+        # Late → −5 only (never +). Early → +5 only after Word confirm above.
+        if fam == "late" or grade_was_late:
+            step, label = -0.005, "Late"
+        elif fam == "early":
             step, label = 0.005, "Early"
         else:
-            step, label = -0.005, "Late"
+            self.note = f"learn: refuse unknown fam {fam}"
+            debug_log(self.note)
+            return False
+        if label == "Late" and step >= 0:
+            debug_log("learn HARD-BLOCK: Late forced to -5 (blocked +)")
+            step = -0.005
 
         old = settings.release
-        settings.release = round(min(2.0, max(0.20, settings.release + step)), 3)
+        new_release = round(min(2.0, max(0.20, settings.release + step)), 3)
+        # Final hard-block: Late must decrease (or stay at floor); never increase.
+        if label == "Late" and new_release > old:
+            debug_log(f"learn HARD-BLOCK: Late refused dial rise {old:.3f}→{new_release:.3f}")
+            new_release = round(max(0.20, old - 0.005), 3)
+            step = -0.005
+        # Final hard-block: Excellent already returned; Early is the only + path.
+
+        settings.release = new_release
         settings.archetype = "custom"
         cfg["release"] = settings.release
         cfg["archetype"] = "custom"
         settings.sync_target()
         self.shots += 1
         self.note = (
-            f"learn {kind}: {label} → {step * 1000:+.0f} ms "
-            f"#{self.shots} {old:.3f}→{settings.release:.3f}s [{confidence:.0%}]"
+            f"learn: {label} → {step * 1000:+.0f} ms "
+            f"#{self.shots} {old:.3f}→{settings.release:.3f}s [{kind} {confidence:.0%}]"
         )
         debug_log(self.note)
         return True
@@ -1981,9 +2046,13 @@ class Settings:
         self.keyboard_shoot = cfg.get("keyboard_shoot", "X")
         self.cue_mode = cfg.get("cue_mode", "timer")
         self.adaptive_learn = bool(cfg.get("adaptive_learn", False))
-        self.learn_word = bool(cfg.get("learn_word", False))
-        self.learn_meter = bool(cfg.get("learn_meter", False))
-        self.ocr_learn = bool(self.learn_word or self.learn_meter)  # legacy alias
+        self.ocr_learn = bool(
+            cfg.get("ocr_learn", False)
+            or cfg.get("learn_word", False)
+            or cfg.get("learn_meter", False)
+        )
+        self.learn_word = self.ocr_learn  # legacy mirrors — ONE Learn
+        self.learn_meter = self.ocr_learn
         self.ocr_roi = _clean_ocr_roi(cfg.get("ocr_roi"))
         try:
             self.motion_extra_ms = int(min(400, max(0, int(cfg.get("motion_extra_ms", 140)))))
@@ -1998,8 +2067,8 @@ class Settings:
         self.target_s = effective_release(self.release, self.animation_speed)
 
     def wants_grade_learn(self):
-        """True when Learn Word and/or Learn Meter should arm after Auto-Release."""
-        return bool(self.learn_word or self.learn_meter)
+        """True when ONE Learn (fused Word+Meter) should arm after Auto-Release."""
+        return bool(self.ocr_learn or self.learn_word or self.learn_meter)
 
     def wants_auto(self):
         """True when either full-panel Auto-Release or Xbox Macro should fire at cue."""
@@ -2072,8 +2141,7 @@ class Timer(threading.Thread):
                 TIMING_OCR.arm(
                     self.events,
                     getattr(self.s, "ocr_roi", None),
-                    learn_word=bool(self.s.learn_word),
-                    learn_meter=bool(self.s.learn_meter),
+                    learn_on=bool(self.s.wants_grade_learn()),
                 )
         else:
             # HUD-only cue still records a result when the finger later lifts; flash now.
@@ -2937,26 +3005,19 @@ class Panel(QWidget):
         v.addLayout(learn_row)
         grade_row = QHBoxLayout()
         grade_row.setSpacing(6)
-        self.learn_word_btn = QPushButton("Learn Word", objectName="pill", checkable=True)
-        self.learn_word_btn.setChecked(bool(s.learn_word))
-        self.learn_word_btn.setToolTip(
-            "OCR flash text only: Early → +5 ms, Late → −5 ms. Flash hue (red/yellow/gray) "
-            "never invents direction. Test alone with Learn Meter OFF. No DLL."
+        self.ocr_learn_btn = QPushButton("Learn", objectName="pill", checkable=True)
+        self.ocr_learn_btn.setChecked(bool(s.ocr_learn))
+        self.ocr_learn_btn.setToolTip(
+            "ONE Learn: fuse meter tip + OCR text. Early +5 / Excellent 0 / Late −5. "
+            "Prefer tip; Word confirms; hue never invents; green never nudges. No DLL."
         )
-        self.learn_word_btn.toggled.connect(lambda on: self.set_attr("learn_word", bool(on)))
-        grade_row.addWidget(self.learn_word_btn, 1)
-        self.learn_meter_btn = QPushButton("Learn Meter", objectName="pill", checkable=True)
-        self.learn_meter_btn.setChecked(bool(s.learn_meter))
-        self.learn_meter_btn.setToolTip(
-            "2K in-game curved shot-meter tip (NOT the Macro overlay bar). "
-            "Under green → Early +5; in green → Excellent 0; past green → Late −5. "
-            "One learn/shot. Test alone with Learn Word OFF. No DLL."
-        )
-        self.learn_meter_btn.toggled.connect(lambda on: self.set_attr("learn_meter", bool(on)))
-        grade_row.addWidget(self.learn_meter_btn, 1)
+        self.ocr_learn_btn.toggled.connect(lambda on: self.set_attr("ocr_learn", bool(on)))
+        grade_row.addWidget(self.ocr_learn_btn, 1)
         v.addLayout(grade_row)
-        # Legacy alias kept for Macro sync helpers.
-        self.ocr_btn = self.learn_word_btn
+        # Legacy aliases for Macro sync helpers.
+        self.learn_word_btn = self.ocr_learn_btn
+        self.learn_meter_btn = self.ocr_learn_btn
+        self.ocr_btn = self.ocr_learn_btn
         # Status lines get full width so they wrap/reflow with Macro widen — not squeezed beside pills.
         self.learn_lbl = QLabel(objectName="status")
         self.learn_lbl.setWordWrap(True)
@@ -3229,10 +3290,19 @@ class Panel(QWidget):
                 val = getattr(self.s, "motion_extra_ms", 140)
         setattr(self.s, key, val)
         self.cfg[key] = val
-        if key in ("learn_word", "learn_meter"):
-            self.s.ocr_learn = bool(self.s.learn_word or self.s.learn_meter)
-            self.cfg["ocr_learn"] = self.s.ocr_learn
-            if val:
+        if key in ("ocr_learn", "learn_word", "learn_meter"):
+            on = bool(val) if key == "ocr_learn" else bool(
+                self.s.ocr_learn or self.s.learn_word or self.s.learn_meter or val
+            )
+            if key == "ocr_learn":
+                on = bool(val)
+            self.s.ocr_learn = on
+            self.s.learn_word = on
+            self.s.learn_meter = on
+            self.cfg["ocr_learn"] = on
+            self.cfg["learn_word"] = on
+            self.cfg["learn_meter"] = on
+            if on:
                 # Grade Learn owns the dial — turn Adaptive off.
                 self.s.adaptive_learn = False
                 self.cfg["adaptive_learn"] = False
@@ -3318,18 +3388,16 @@ class Panel(QWidget):
         col = self.t["muted"]
         wait = ""
         if self.s.wants_grade_learn():
-            bits = []
-            if self.s.learn_meter:
-                bits.append("meter")
-            if self.s.learn_word:
-                bits.append("word")
-            wait = f" · waiting {'+'.join(bits)}…"
+            wait = " · waiting Learn…"
         src = f" · {source}" if source and source != "hud" else ""
         self.last.setText(
             f'Last: <b style="color:{col}">{dur:.3f}s</b>{src}{wait}'
         )
         self._last_dur = dur
         self._last_source = source
+        # Fused Learn owns the dial — never Adaptive/HUD nudge without a real grade.
+        if self.s.wants_grade_learn():
+            return
         if LEARNER.observe(self.s, self.cfg, dur, source=source or "hud"):
             save_config(self.cfg)
             self.show_value()
@@ -3582,20 +3650,16 @@ class XboxMacroBar(QWidget):
         v.addLayout(cont_row)
         learn_row = QHBoxLayout()
         learn_row.setSpacing(6)
-        self.learn_word_btn = QPushButton("Learn Word", objectName="pill", checkable=True)
-        self.learn_word_btn.setToolTip(
-            "OCR Early/Late text → ±5 ms. Hue never invents direction. Test alone."
+        self.ocr_learn_btn = QPushButton("Learn", objectName="pill", checkable=True)
+        self.ocr_learn_btn.setToolTip(
+            "ONE Learn: fuse tip + OCR. Early +5 / Excellent 0 / Late −5. Late never +."
         )
-        self.learn_word_btn.toggled.connect(self.set_learn_word)
-        learn_row.addWidget(self.learn_word_btn, 1)
-        self.learn_meter_btn = QPushButton("Learn Meter", objectName="pill", checkable=True)
-        self.learn_meter_btn.setToolTip(
-            "2K curved shot-meter tip vs green (not Macro bar) → Early +5 / Excellent 0 / Late −5."
-        )
-        self.learn_meter_btn.toggled.connect(self.set_learn_meter)
-        learn_row.addWidget(self.learn_meter_btn, 1)
+        self.ocr_learn_btn.toggled.connect(self.set_ocr_learn)
+        learn_row.addWidget(self.ocr_learn_btn, 1)
         v.addLayout(learn_row)
-        self.ocr_btn = self.learn_word_btn  # legacy alias
+        self.learn_word_btn = self.ocr_learn_btn
+        self.learn_meter_btn = self.ocr_learn_btn
+        self.ocr_btn = self.ocr_learn_btn
         self.motion_hint = QLabel(objectName="hint")
         self.motion_hint.setWordWrap(True)
         v.addWidget(self.motion_hint)
@@ -3660,16 +3724,11 @@ class XboxMacroBar(QWidget):
         # Keep button short so Contested / OCR never clip each other; ms lives in the hint.
         self.contested_btn.setText("Contested +" if not contested else "Contested ON")
         self.contested_btn.blockSignals(False)
-        word_on = bool(getattr(self.s, "learn_word", False))
-        meter_on = bool(getattr(self.s, "learn_meter", False))
-        self.learn_word_btn.blockSignals(True)
-        self.learn_word_btn.setChecked(word_on)
-        self.learn_word_btn.setText("Word ON" if word_on else "Learn Word")
-        self.learn_word_btn.blockSignals(False)
-        self.learn_meter_btn.blockSignals(True)
-        self.learn_meter_btn.setChecked(meter_on)
-        self.learn_meter_btn.setText("Meter ON" if meter_on else "Learn Meter")
-        self.learn_meter_btn.blockSignals(False)
+        learn_on = bool(getattr(self.s, "ocr_learn", False) or self.s.wants_grade_learn())
+        self.ocr_learn_btn.blockSignals(True)
+        self.ocr_learn_btn.setChecked(learn_on)
+        self.ocr_learn_btn.setText("Learn ON" if learn_on else "Learn")
+        self.ocr_learn_btn.blockSignals(False)
         if contested:
             self.motion_hint.setText(
                 f"Contested hold +{extra} ms · stick/run also +{extra} ms · standing base unchanged"
@@ -3682,10 +3741,10 @@ class XboxMacroBar(QWidget):
             self.ocr_grade.setText(
                 f"Grade: {TIMING_OCR.last_label} ({TIMING_OCR.last_conf:.0%})"
             )
-        elif word_on or meter_on:
+        elif learn_on:
             self.ocr_grade.setText(f"Grade: — · {TIMING_OCR.detail}")
         else:
-            self.ocr_grade.setText("Grade: — (Learn Word/Meter off)")
+            self.ocr_grade.setText("Grade: — (Learn off)")
         self.refresh_status()
 
     def _commit_release(self, seconds):
@@ -3715,14 +3774,9 @@ class XboxMacroBar(QWidget):
             elif not pads:
                 bits.append(f"{dot(WARN)} No pad visible — plug in controller (reboot if Device Manager says pending).")
         mode = getattr(self.s, "cue_mode", "timer")
-        grade_bits = []
-        if getattr(self.s, "learn_word", False):
-            grade_bits.append("Word")
-        if getattr(self.s, "learn_meter", False):
-            grade_bits.append("Meter")
         bits.append(f"{dot(self.t['accent'])} Cue: {mode}"
-                    + (" · learn ON" if getattr(self.s, "adaptive_learn", False) else " · learn off")
-                    + (f" · {'+'.join(grade_bits)} ON" if grade_bits else " · grade off"))
+                    + (" · adaptive ON" if getattr(self.s, "adaptive_learn", False) else " · adaptive off")
+                    + (" · Learn ON" if self.s.wants_grade_learn() else " · Learn off"))
         extra = int(getattr(self.s, "motion_extra_ms", 140))
         if getattr(self.s, "contested_hold", False):
             bits.append(f"{dot(self.t['accent'])} Contested hold +{extra} ms")
@@ -3758,12 +3812,15 @@ class XboxMacroBar(QWidget):
             self.panel.contested_btn.setChecked(self.s.contested_hold)
             self.panel.contested_btn.blockSignals(False)
 
-    def _set_grade_learn(self, key, on):
+    def set_ocr_learn(self, on):
+        """ONE Learn ON — fuse Word+Meter. Late always −5."""
         on = bool(on)
-        setattr(self.s, key, on)
-        self.cfg[key] = on
-        self.s.ocr_learn = bool(self.s.learn_word or self.s.learn_meter)
-        self.cfg["ocr_learn"] = self.s.ocr_learn
+        self.s.ocr_learn = on
+        self.s.learn_word = on
+        self.s.learn_meter = on
+        self.cfg["ocr_learn"] = on
+        self.cfg["learn_word"] = on
+        self.cfg["learn_meter"] = on
         if on:
             self.s.adaptive_learn = False
             self.cfg["adaptive_learn"] = False
@@ -3774,25 +3831,17 @@ class XboxMacroBar(QWidget):
         save_config(self.cfg)
         self.sync()
         if self.panel is not None:
-            for btn_attr, flag in (
-                ("learn_word_btn", "learn_word"),
-                ("learn_meter_btn", "learn_meter"),
-            ):
-                btn = getattr(self.panel, btn_attr, None)
-                if btn is not None:
-                    btn.blockSignals(True)
-                    btn.setChecked(bool(getattr(self.s, flag, False)))
-                    btn.blockSignals(False)
+            btn = getattr(self.panel, "ocr_learn_btn", None) or getattr(self.panel, "ocr_btn", None)
+            if btn is not None:
+                btn.blockSignals(True)
+                btn.setChecked(on)
+                btn.blockSignals(False)
 
     def set_learn_word(self, on):
-        self._set_grade_learn("learn_word", on)
+        self.set_ocr_learn(on)
 
     def set_learn_meter(self, on):
-        self._set_grade_learn("learn_meter", on)
-
-    def set_ocr_learn(self, on):
-        """Legacy: maps old OCR Learn toggle → Learn Word."""
-        self.set_learn_word(on)
+        self.set_ocr_learn(on)
 
     def nudge(self, d):
         apply_release_seconds(self, round(min(2.0, max(0.05, self.s.release + d)), 3))

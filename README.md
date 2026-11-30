@@ -40,8 +40,8 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 - **Auto-Release** (off by default): **offline / practice only.** At the cue, clears shoot on the ViGEm virtual pad and sends a keyboard KEYUP for **KB SHOOT**.
 - **Cue source**: **Timer** (default open-loop), **Meter** (screen-pixel green watch), or **Both** (whichever fires first). No game memory.
 - **Adaptive Learn** (off by default): when explicitly ON, nudges release only from **manual** early/late feedback (never from Auto timer/meter cues, never below 0.20s). Leave OFF until in-game ViGEm release works.
-- **Learn Word / Learn Meter** (both off by default; test each alone): after Auto-Release, nudge hold **±5 ms**/shot. Word = OCR flash text only (Early +5 / Late −5 / Excellent 0; hue never invents direction). Meter = **2K in-game curved shot-meter tip** vs green (under→Early, in→Excellent, past→Late) — **not** the Macro overlay bar. Feedback only — never the release trigger. Tune `ocr_roi` if Word grades miss.
-- **Xbox Macro** window: pad feeder + Learn Word/Meter + last grade; Full settings in the same window (default wider; drag the right edge to resize — width saved).
+- **Learn** (off by default): one fused toggle after Auto-Release. Meter tip + OCR text → **Early +5 / Excellent 0 / Late −5**. Word Late/Excellent override false meter Early; meter Early alone does not nudge. Hue never invents. Feedback only — never the release trigger.
+- **Xbox Macro** window: pad feeder + Learn + last grade; Full settings in the same window (default wider; drag the right edge to resize — width saved).
 - Meter result colours: green within 15 ms, orange within 40 ms, red beyond.
 
 ## Theme editor

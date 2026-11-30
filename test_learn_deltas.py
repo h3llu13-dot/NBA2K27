@@ -14,13 +14,15 @@ from shot_timer import (  # noqa: E402
     Settings,
     _grade_family,
     _learn_nudge_label,
+    fuse_learn_grade,
     fuse_timing_grade,
     grade_meter_tip_bgr,
     parse_timing_grade,
 )
 
 
-def _settings(release=0.500, learn_word=False, learn_meter=False):
+def _settings(release=0.500, learn_word=False, learn_meter=False, ocr_learn=None):
+    learn = bool(ocr_learn) if ocr_learn is not None else bool(learn_word or learn_meter)
     cfg = {
         "release": release,
         "button": "X",
@@ -36,9 +38,9 @@ def _settings(release=0.500, learn_word=False, learn_meter=False):
         "keyboard_shoot": "X",
         "cue_mode": "timer",
         "adaptive_learn": False,
-        "learn_word": learn_word,
-        "learn_meter": learn_meter,
-        "ocr_learn": learn_word or learn_meter,
+        "learn_word": learn,
+        "learn_meter": learn,
+        "ocr_learn": learn,
         "ocr_roi": [0.25, 0.14, 0.75, 0.44],
         "motion_extra_ms": 140,
         "contested_hold": False,
@@ -90,7 +92,7 @@ class LearnWordDeltaTests(unittest.TestCase):
         ok = learner.observe_grade(s, cfg, "early", 0.82, text="Early")
         self.assertTrue(ok)
         self.assertAlmostEqual(s.release, 0.505, places=3)
-        self.assertIn("learn word: Early → +5", learner.note)
+        self.assertIn("Early → +5", learner.note)
 
     def test_late_minus_5(self):
         s, cfg = _settings(0.500, learn_word=True)
@@ -99,7 +101,7 @@ class LearnWordDeltaTests(unittest.TestCase):
         ok = learner.observe_grade(s, cfg, "late", 0.82, text="Late+(flash:yellow)")
         self.assertTrue(ok)
         self.assertAlmostEqual(s.release, 0.495, places=3)
-        self.assertIn("learn word: Late → -5", learner.note.replace("−", "-"))
+        self.assertIn("Late → -5", learner.note.replace("−", "-"))
 
     def test_excellent_zero(self):
         s, cfg = _settings(0.500, learn_word=True)
@@ -119,6 +121,56 @@ class LearnWordDeltaTests(unittest.TestCase):
         self.assertAlmostEqual(s.release, 0.500, places=3)
         self.assertIn("hue-only blocked", learner.note)
 
+
+class FuseLearnGradeTests(unittest.TestCase):
+    def test_word_late_overrides_meter_early(self):
+        g, c, t, src = fuse_learn_grade(
+            ("early", 0.90, "(meter:tip=50<80 green=80-100)"),
+            ("late", 0.80, "Late"),
+        )
+        self.assertEqual(g, "late")
+        self.assertEqual(src, "word-late")
+
+    def test_meter_late_alone(self):
+        g, c, t, src = fuse_learn_grade(
+            ("late", 0.80, "(meter:tip=120>100 green=80-100)"),
+            (None, 0.0, ""),
+        )
+        self.assertEqual(g, "late")
+        self.assertEqual(src, "meter-late")
+
+    def test_meter_green_excellent_zero_path(self):
+        g, c, t, src = fuse_learn_grade(
+            ("excellent", 0.90, "(meter:tip=90 green=80-100)"),
+            ("late", 0.80, "Late"),
+        )
+        self.assertEqual(g, "excellent")
+        self.assertEqual(src, "meter-green")
+
+    def test_refuse_meter_early_alone(self):
+        g, c, t, src = fuse_learn_grade(
+            ("early", 0.92, "(meter:tip=50<80 green=80-100)"),
+            (None, 0.0, ""),
+        )
+        self.assertIsNone(g)
+        self.assertEqual(src, "refuse-early")
+
+    def test_word_early_confirms(self):
+        g, c, t, src = fuse_learn_grade(
+            ("early", 0.80, "(meter:tip=50<80 green=80-100)"),
+            ("early", 0.82, "Early"),
+        )
+        self.assertEqual(g, "early")
+        self.assertEqual(src, "fuse-agree")
+
+    def test_word_fallback_when_no_tip(self):
+        g, c, t, src = fuse_learn_grade(
+            (None, 0.0, "meter: no tip"),
+            ("late", 0.82, "Late"),
+        )
+        self.assertEqual(g, "late")
+        self.assertEqual(src, "word-late")
+
     def test_one_learn_per_shot(self):
         s, cfg = _settings(0.500, learn_word=True)
         learner = AdaptiveLearner()
@@ -135,31 +187,58 @@ class LearnMeterDeltaTests(unittest.TestCase):
         learner = AdaptiveLearner()
         learner.begin_shot()
         ok = learner.observe_grade(
-            s, cfg, "late", 0.92, text="(meter:tip>120 green=80-100)"
+            s, cfg, "late", 0.92, text="(meter:tip=120>100 green=80-100)"
         )
         self.assertTrue(ok)
         self.assertAlmostEqual(s.release, 0.495, places=3)
-        self.assertIn("learn meter: Late → -5", learner.note.replace("−", "-"))
+        self.assertIn("Late → -5", learner.note.replace("−", "-"))
 
-    def test_meter_early_plus_5(self):
+    def test_late_grade_never_increases_dial(self):
+        """HARD-BLOCK: grade Late must apply −5 even if tip detail looks Early."""
         s, cfg = _settings(0.500, learn_meter=True)
         learner = AdaptiveLearner()
         learner.begin_shot()
         ok = learner.observe_grade(
-            s, cfg, "early", 0.80, text="(meter:tip<60 green=80-100)"
+            s, cfg, "late", 0.90, text="(meter:tip=50<80 green=80-100)"
         )
         self.assertTrue(ok)
-        self.assertAlmostEqual(s.release, 0.505, places=3)
+        self.assertLess(s.release, 0.500)
+        self.assertAlmostEqual(s.release, 0.495, places=3)
+        self.assertIn("Late → -5", learner.note.replace("−", "-"))
 
-    def test_meter_ignored_when_word_only(self):
-        s, cfg = _settings(0.500, learn_word=True, learn_meter=False)
+    def test_excellent_grade_never_nudges(self):
+        """HARD-BLOCK: grade Excellent → 0 even if tip detail looks Early."""
+        s, cfg = _settings(0.500, ocr_learn=True)
         learner = AdaptiveLearner()
         learner.begin_shot()
         ok = learner.observe_grade(
-            s, cfg, "late", 0.92, text="(meter:tip>120 green=80-100)"
+            s, cfg, "excellent", 0.90, text="(meter:tip=50<80 green=80-100)"
         )
         self.assertFalse(ok)
         self.assertAlmostEqual(s.release, 0.500, places=3)
+        self.assertIn("0 ms", learner.note)
+        self.assertIn("HARD-BLOCK", learner.note)
+
+    def test_meter_early_alone_refused(self):
+        s, cfg = _settings(0.500, ocr_learn=True)
+        learner = AdaptiveLearner()
+        learner.begin_shot()
+        ok = learner.observe_grade(
+            s, cfg, "early", 0.90, text="(meter:tip=60<80 green=80-100)"
+        )
+        self.assertFalse(ok)
+        self.assertAlmostEqual(s.release, 0.500, places=3)
+        self.assertIn("refuse meter-Early alone", learner.note)
+
+    def test_early_plus_5_needs_word(self):
+        s, cfg = _settings(0.500, ocr_learn=True)
+        learner = AdaptiveLearner()
+        learner.begin_shot()
+        ok = learner.observe_grade(
+            s, cfg, "early", 0.80, text="Early+(meter:tip=60<80 green=80-100)"
+        )
+        self.assertTrue(ok)
+        self.assertAlmostEqual(s.release, 0.505, places=3)
 
 
 class MeterTipSyntheticTests(unittest.TestCase):
@@ -297,7 +376,7 @@ class MeterTipSyntheticTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertAlmostEqual(s.release, 0.500, places=3)
         self.assertIn("0 ms", learner.note)
-        self.assertIn("no nudge", learner.note)
+        self.assertIn("0 ms", learner.note)
 
 
 if __name__ == "__main__":
