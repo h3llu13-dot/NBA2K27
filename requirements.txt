@@ -1,2 +1,9 @@
 PySide6==6.8.1
 vgamepad==0.2.0; platform_system=="Windows"
+# Optional Windows OCR for post-release timing-flash feedback (no game memory).
+winrt-runtime==4.2.1; platform_system=="Windows"
+winrt-Windows.Foundation==4!10.0.28000.2957; platform_system=="Windows"
+winrt-Windows.Foundation.Collections==4!10.0.28000.2957; platform_system=="Windows"
+winrt-Windows.Graphics.Imaging==4!10.0.28000.2957; platform_system=="Windows"
+winrt-Windows.Media.Ocr==4!10.0.28000.2957; platform_system=="Windows"
+winrt-Windows.Storage.Streams==4!10.0.28000.2957; platform_system=="Windows"
