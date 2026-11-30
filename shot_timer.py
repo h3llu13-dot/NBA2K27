@@ -48,7 +48,7 @@ from PySide6.QtGui import QColor, QFont, QGuiApplication, QLinearGradient, QPain
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QButtonGroup, QColorDialog, QComboBox, QDialog, QFontComboBox, QFrame,
     QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton,
-    QSlider, QSpinBox, QVBoxLayout, QWidget,
+    QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
 if IS_WIN:
@@ -2199,6 +2199,7 @@ QLabel#cap {{ font-size: {f - 2}px; font-weight: 600; letter-spacing: 1.5px; col
 QLabel#status {{ font-size: {f - 1}px; color: {mut}; }}
 QLabel#hint {{ font-size: {f - 2}px; color: {rgba(mut, 150)}; }}
 QLabel#val {{ font-size: {f - 1}px; color: {mut}; min-width: 52px; }}
+QLabel#status, QLabel#hint, QLabel#cap {{ min-width: 0; }}
 QPushButton {{ background: rgba(255,255,255,14); border: 1px solid rgba(255,255,255,18);
               border-radius: {br}px; padding: 7px 12px; }}
 QPushButton:hover {{ background: rgba(255,255,255,30); }}
@@ -2216,7 +2217,8 @@ QPushButton#close:hover {{ color: {txt}; }}
 QPushButton#swatch {{ min-width: 34px; max-width: 34px; min-height: 22px; max-height: 22px; padding: 0;
                      border: 2px solid rgba(255,255,255,40); border-radius: 6px; }}
 QComboBox, QSpinBox, QLineEdit, QFontComboBox {{ background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,20);
-              border-radius: {br}px; padding: 4px 10px; min-height: 26px; }}
+              border-radius: {br}px; padding: 4px 10px; min-height: 26px; min-width: 0; }}
+QComboBox {{ max-width: 16777215; }}
 QComboBox::drop-down {{ border: none; width: 22px; }}
 QComboBox QAbstractItemView {{ background: {t['panel_bg']}; border: 1px solid rgba(255,255,255,30);
               selection-background-color: {rgba(acc, 70)}; }}
@@ -2249,8 +2251,10 @@ class Panel(QWidget):
         outer = QVBoxLayout(self)
         if self.embedded:
             # Sheet inside Macro — no second top-level chrome / shadow.
+            # Width tracks Macro via apply_content_width (not a fixed narrow column).
             outer.setContentsMargins(0, 8, 0, 0)
-            self.card.setFixedWidth(360)
+            self.card.setMinimumWidth(280)
+            self.card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         else:
             self.card.setGraphicsEffect(QGraphicsDropShadowEffect(
                 self.card, blurRadius=40, offset=QPoint(0, 10), color=QColor(0, 0, 0, 160)))
@@ -2259,16 +2263,15 @@ class Panel(QWidget):
         outer.addWidget(self.card)
         outer.setSizeConstraint(QLayout.SetFixedSize)   # panel always hugs the visible tab
         v = QVBoxLayout(self.card)
-        v.setContentsMargins(16 if self.embedded else 20, 14 if self.embedded else 16,
-                             16 if self.embedded else 20, 14 if self.embedded else 16)
+        # Embedded: tighter side padding so content uses Macro width (parent already pads).
+        side = 4 if self.embedded else 20
+        v.setContentsMargins(side, 14 if self.embedded else 16, side, 14 if self.embedded else 16)
         v.setSpacing(10)
 
         # header
         hdr = QHBoxLayout()
         hdr.addWidget(QLabel("SETTINGS" if self.embedded else "SHOT TIMER", objectName="title"))
         hdr.addStretch()
-        self.pad_lbl = QLabel(objectName="status")
-        hdr.addWidget(self.pad_lbl)
         if self.embedded:
             done = QPushButton("Done", objectName="pill", clicked=self._collapse_embedded)
             done.setToolTip("Hide Full settings (stay in Macro)")
@@ -2278,6 +2281,11 @@ class Panel(QWidget):
             x.setToolTip("Quit")
             hdr.addWidget(x)
         v.addLayout(hdr)
+        # Feeder / pad status on its own wrapping row (never crushed beside Done).
+        self.pad_lbl = QLabel(objectName="status")
+        self.pad_lbl.setWordWrap(True)
+        self.pad_lbl.setMinimumWidth(0)
+        v.addWidget(self.pad_lbl)
 
         # tabs
         tabs = QHBoxLayout()
@@ -2329,6 +2337,8 @@ class Panel(QWidget):
         big.addWidget(QPushButton("+", objectName="round", clicked=lambda: self.nudge(RELEASE_STEP_S)))
         v.addLayout(big)
         self.last = QLabel("Take a shot to see your release", objectName="status", alignment=Qt.AlignCenter)
+        self.last.setWordWrap(True)
+        self.last.setMinimumWidth(0)
         v.addWidget(self.last)
         v.addWidget(self._sep())
 
@@ -2447,6 +2457,7 @@ class Panel(QWidget):
         self.cue_group.buttonClicked.connect(self.pick_cue_mode)
         v.addLayout(src)
         learn_row = QHBoxLayout()
+        learn_row.setSpacing(6)
         self.learn_btn = QPushButton("Adaptive Learn", objectName="pill", checkable=True)
         self.learn_btn.setChecked(bool(s.adaptive_learn))
         self.learn_btn.setToolTip(
@@ -2454,7 +2465,7 @@ class Panel(QWidget):
             "(never from Auto timer/meter cues, never below 0.20s). Does not read game memory."
         )
         self.learn_btn.toggled.connect(lambda on: self.set_attr("adaptive_learn", bool(on)))
-        learn_row.addWidget(self.learn_btn)
+        learn_row.addWidget(self.learn_btn, 1)
         self.ocr_btn = QPushButton("OCR Learn", objectName="pill", checkable=True)
         self.ocr_btn.setChecked(bool(s.ocr_learn))
         self.ocr_btn.setToolTip(
@@ -2463,19 +2474,23 @@ class Panel(QWidget):
             "No game memory / DLL inject."
         )
         self.ocr_btn.toggled.connect(lambda on: self.set_attr("ocr_learn", bool(on)))
-        learn_row.addWidget(self.ocr_btn)
+        learn_row.addWidget(self.ocr_btn, 1)
+        v.addLayout(learn_row)
+        # Status lines get full width so they wrap/reflow with Macro widen — not squeezed beside pills.
         self.learn_lbl = QLabel(objectName="status")
         self.learn_lbl.setWordWrap(True)
-        learn_row.addWidget(self.learn_lbl, 1)
-        v.addLayout(learn_row)
+        self.learn_lbl.setMinimumWidth(0)
+        v.addWidget(self.learn_lbl)
         self.ocr_lbl = QLabel(objectName="status")
         self.ocr_lbl.setWordWrap(True)
+        self.ocr_lbl.setMinimumWidth(0)
         self.ocr_lbl.setText(f"{dot(self.t['muted'])} OCR grade: —")
         v.addWidget(self.ocr_lbl)
 
-        v.addWidget(QLabel("CONTESTED / ON-MOVE", objectName="cap"))
-        motion_row = QHBoxLayout()
-        motion_row.setSpacing(6)
+        contested_cap = QLabel("CONTESTED / ON-MOVE", objectName="cap")
+        contested_cap.setWordWrap(True)
+        contested_cap.setMinimumWidth(0)
+        v.addWidget(contested_cap)
         self.contested_btn = QPushButton("Contested +", objectName="pill", checkable=True)
         self.contested_btn.setChecked(bool(s.contested_hold))
         self.contested_btn.setToolTip(
@@ -2483,32 +2498,45 @@ class Panel(QWidget):
             "Run / step-jump stick motion adds the same extra automatically."
         )
         self.contested_btn.toggled.connect(lambda on: self.set_attr("contested_hold", bool(on)))
-        motion_row.addWidget(self.contested_btn)
-        motion_row.addWidget(QLabel("extra", objectName="cap"))
+        v.addWidget(self.contested_btn)
+        motion_row = QHBoxLayout()
+        motion_row.setSpacing(6)
+        extra_lab = QLabel("extra", objectName="cap")
+        extra_lab.setWordWrap(True)
+        motion_row.addWidget(extra_lab)
         self.motion_extra = QSpinBox(
             minimum=0, maximum=400, singleStep=10, suffix=" ms", value=int(s.motion_extra_ms)
         )
+        self.motion_extra.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.motion_extra.setMinimumWidth(0)
         self.motion_extra.setToolTip(
             "Added to the open-loop cue when left stick is engaged during the hold, "
             "or when Contested + is ON. Standing unguarded uses base release only."
         )
         self.motion_extra.valueChanged.connect(lambda val: self.set_attr("motion_extra_ms", int(val)))
-        motion_row.addWidget(self.motion_extra)
-        motion_row.addStretch()
+        motion_row.addWidget(self.motion_extra, 1)
         v.addLayout(motion_row)
         v.addWidget(self._sep())
 
-        v.addWidget(QLabel("GAME WINDOW", objectName="cap"))
+        game_cap = QLabel("GAME WINDOW", objectName="cap")
+        game_cap.setWordWrap(True)
+        v.addWidget(game_cap)
         row = QHBoxLayout()
+        row.setSpacing(6)
         self.win = QComboBox()
+        self.win.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.win.setMinimumWidth(0)
+        self.win.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.win.setMinimumContentsLength(8)
         self.win.activated.connect(self.pick_window)
         row.addWidget(self.win, 1)
         ref = QPushButton("↻", clicked=self.refresh_windows)
         ref.setToolTip("Refresh window list")
-        row.addWidget(ref)
+        row.addWidget(ref, 0)
         v.addLayout(row)
         self.game_lbl = QLabel(objectName="status")
         self.game_lbl.setWordWrap(True)
+        self.game_lbl.setMinimumWidth(0)
         v.addWidget(self.game_lbl)
         self.admin_btn = QPushButton("Restart as admin", objectName="pill", clicked=restart_as_admin)
         self.admin_btn.hide()
@@ -2592,6 +2620,29 @@ class Panel(QWidget):
         for j, pg in enumerate(self.pages):
             pg.setVisible(j == i)
         self.hud.set_demo(i == 1 and self.isVisible())
+        # Height hugs the active tab; width already set by Macro.
+        if self.embedded:
+            self.adjustSize()
+
+    def apply_content_width(self, card_width):
+        """Expand SETTINGS with Macro width so labels/combo reflow instead of clipping."""
+        if not self.embedded:
+            return
+        w = max(280, int(card_width))
+        self.card.setFixedWidth(w)
+        # Inner text width ≈ card minus side margins (embedded uses 4px each side).
+        text_w = max(240, w - 12)
+        for lab in (self.pad_lbl, self.last, self.learn_lbl, self.ocr_lbl, self.game_lbl):
+            if lab is None:
+                continue
+            lab.setWordWrap(True)
+            lab.setMinimumWidth(0)
+            lab.setMaximumWidth(text_w)
+        if getattr(self, "win", None) is not None:
+            self.win.setMinimumWidth(0)
+            self.win.setMaximumWidth(max(160, text_w - 40))
+            self.win.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.adjustSize()
 
     def sync_theme_controls(self):
         for key, sw in self.swatches.items():
@@ -3091,16 +3142,22 @@ class XboxMacroBar(QWidget):
         contested = bool(getattr(self.s, "contested_hold", False))
         self.contested_btn.blockSignals(True)
         self.contested_btn.setChecked(contested)
-        self.contested_btn.setText(f"Contested +{extra} ms" if contested else "Contested +")
+        # Keep button short so Contested / OCR never clip each other; ms lives in the hint.
+        self.contested_btn.setText("Contested +" if not contested else "Contested ON")
         self.contested_btn.blockSignals(False)
         ocr_on = bool(getattr(self.s, "ocr_learn", False))
         self.ocr_btn.blockSignals(True)
         self.ocr_btn.setChecked(ocr_on)
         self.ocr_btn.setText("OCR Learn ON" if ocr_on else "OCR Learn")
         self.ocr_btn.blockSignals(False)
-        self.motion_hint.setText(
-            f"Stick/run auto +{extra} ms · standing base unchanged"
-        )
+        if contested:
+            self.motion_hint.setText(
+                f"Contested hold +{extra} ms · stick/run also +{extra} ms · standing base unchanged"
+            )
+        else:
+            self.motion_hint.setText(
+                f"Stick/run auto +{extra} ms · Contested off · standing base unchanged"
+            )
         if TIMING_OCR.last_label:
             self.ocr_grade.setText(
                 f"OCR grade: {TIMING_OCR.last_label} ({TIMING_OCR.last_conf:.0%})"
@@ -3216,9 +3273,17 @@ class XboxMacroBar(QWidget):
         else:
             width = MACRO_COMPACT_W
         self.card.setFixedWidth(width)
-        if self.panel is not None and getattr(self.panel, "card", None) is not None:
-            # Embedded sheet fills the Macro card (no nested side gutters).
-            self.panel.card.setFixedWidth(max(320, width - 8))
+        # Macro card pads 16px each side — wrapping labels must use that inner width.
+        text_w = max(200, width - 32)
+        for lab in (self.status, self.last, self.ocr_grade, self.motion_hint):
+            lab.setWordWrap(True)
+            lab.setMinimumWidth(0)
+            lab.setMaximumWidth(text_w)
+        if self.panel is not None and hasattr(self.panel, "apply_content_width"):
+            # Nested SETTINGS card fills Macro content width (not width-8 overflow).
+            self.panel.apply_content_width(max(280, width - 32))
+        elif self.panel is not None and getattr(self.panel, "card", None) is not None:
+            self.panel.card.setFixedWidth(max(280, width - 32))
             self.panel.adjustSize()
         self.adjustSize()
         if persist and self.full_open:
