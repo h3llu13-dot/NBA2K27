@@ -1047,14 +1047,17 @@ def fuse_timing_grade(text_hit, color_hit):
     """Merge OCR text + flash-color votes. Returns (grade, conf, text, source).
 
     text_hit / color_hit: (grade, conf, detail) or (None, 0, "").
-    Prefer agreement; else strong text; else strong/mid color alone.
+    OCR text always wins on disagreement (color Late must not override Early text).
     """
     tg, tc, tt = text_hit if text_hit else (None, 0.0, "")
     cg, cc, ct = color_hit if color_hit else (None, 0.0, "")
     if tg and cg and _grade_family(tg) == _grade_family(cg):
         conf = min(0.95, max(tc, cc) + 0.10)
         return tg, conf, f"{tt}+{ct}", "agree"
+    # Text wins conflicts — gold Early was often misread as color Late.
     if tg and tc >= OCR_TEXT_LEARN_MIN:
+        return tg, tc, tt, "text"
+    if tg and cg and _grade_family(tg) != _grade_family(cg) and tc >= 0.55:
         return tg, tc, tt, "text"
     if cg and cc >= OCR_COLOR_LEARN_MIN:
         return cg, cc, ct, "color"
@@ -1188,8 +1191,8 @@ def parse_timing_grade(text):
 def color_grade_flash(width, height, bgr):
     """Map 2K timing-flash colors → grade. Returns (grade, conf, color_name) or (None,0,'').
 
-    Yellow/gold → Early, red/orange → Late, green → Excellent, gray/silver → Excellent.
-    Confidence = dominance share of bright flash pixels (mid ~0.36–0.50 is learnable).
+    Yellow/gold/amber → Early (+hold). Pure red → Late. Green/gray → Excellent.
+    Gold Early must NOT be classified as orange Late (that was decreasing the dial).
     """
     if width < 8 or height < 8 or not bgr:
         return None, 0.0, ""
@@ -1214,15 +1217,15 @@ def color_grade_flash(width, height, bgr):
             # Green → Excellent.
             elif g >= 145 and g >= r + 15 and g >= b + 15:
                 excellent += 1
-            # Yellow / gold → Early.
-            elif r >= 160 and g >= 130 and b <= 120 and (r + g) >= b * 2 + 40:
+            # Yellow / gold / amber → Early (includes mid-gold that used to hit "orange→late").
+            elif r >= 150 and g >= 95 and b <= 140 and g >= b + 10 and r >= b + 25:
                 early += 1
-            # Orange → Slightly late.
-            elif r >= 170 and 90 <= g <= 160 and b <= 100 and r >= g + 25:
-                slightly_late += 1
-            # Red / coral → Late.
-            elif r >= 160 and g <= 110 and b <= 110 and r >= g + 40:
+            # Pure red → Late (strict low green — not gold).
+            elif r >= 170 and g <= 90 and b <= 100 and r >= g + 55:
                 late += 1
+            # Deep orange-red → Slightly late (between gold and pure red).
+            elif r >= 175 and 90 < g <= 115 and b <= 85 and r >= g + 55:
+                slightly_late += 1
             else:
                 total -= 1  # not a timing-flash pixel
                 continue
@@ -1234,12 +1237,18 @@ def color_grade_flash(width, height, bgr):
         "slightly_late": slightly_late,
         "excellent": excellent,
     }
+    # If yellow/gold is competitive, never call it Late (Early flash misread).
+    if early > 0 and (late + slightly_late) > 0 and early >= 0.35 * (early + late + slightly_late):
+        scores["late"] = 0
+        scores["slightly_late"] = 0
     grade = max(scores, key=scores.get)
     votes = scores[grade]
     if votes < max(6, total * 0.22):
         return None, 0.0, ""
     share = votes / max(total, 1)
-    # Mid dominance (~0.35–0.45) → ~0.38–0.50 conf so Late ~39% can Learn.
+    # Late color alone needs clearer dominance than Early yellow.
+    if grade in ("late", "slightly_late") and share < 0.45:
+        return None, 0.0, ""
     conf = min(0.88, 0.28 + share * 0.70)
     color_name = {
         "early": "yellow",
@@ -1505,7 +1514,13 @@ class AdaptiveLearner:
             )
             debug_log(self.note)
             return False
-        step = float(GRADE_NUDGE_S[grade])
+        # Hard sign lock: Early family always +5 ms, Late family always −5 ms.
+        if grade in ("early", "slightly_early"):
+            step = 0.005
+        elif grade in ("late", "slightly_late"):
+            step = -0.005
+        else:
+            step = float(GRADE_NUDGE_S.get(grade, 0.0))
         label = GRADE_LABELS.get(grade, grade)
         if abs(step) < 0.001:
             self.note = f"ocr: {label} ({confidence:.0%} {kind}) — no change"
@@ -1519,9 +1534,10 @@ class AdaptiveLearner:
         cfg["archetype"] = "custom"
         settings.sync_target()
         self.shots += 1
+        # Explicit sign in log so Early→+ is auditable.
         self.note = (
             f"ocr learn #{self.shots}: {old:.3f}→{settings.release:.3f}s "
-            f"({label} {confidence:.0%} {kind} nudge {step * 1000:+.0f} ms)"
+            f"nudge {step * 1000:+.0f} ms ({label}) [{kind} {confidence:.0%}]"
         )
         debug_log(self.note)
         return True
