@@ -41,7 +41,7 @@ Get **ShotTimer.exe** from the [latest release](https://github.com/h3llu13-dot/N
 - **Cue source**: **Timer** (default open-loop), **Meter** (screen-pixel green watch), or **Both** (whichever fires first). No game memory.
 - **Adaptive Learn** (off by default): when explicitly ON, nudges release only from **manual** early/late feedback (never from Auto timer/meter cues, never below 0.20s). Leave OFF until in-game ViGEm release works.
 - **OCR Learn** (off by default): after Auto-Release, grades the on-screen Early / Excellent / Late flash via Windows OCR **and** flash color (yellow→Early, red→Late, green/gray→Excellent). Nudges **±5 ms**/shot (Excellent = 0). Text ≥50%, color ≥36%, or color+text agreement. Feedback only — never the release trigger. Tune `ocr_roi` if grades miss.
-- **Xbox Macro** window: pad feeder + OCR Learn + last grade; Full settings in the same window.
+- **Xbox Macro** window: pad feeder + OCR Learn + last grade; Full settings in the same window (default wider; drag the right edge to resize — width saved).
 - Meter result colours: green within 15 ms, orange within 40 ms, red beyond.
 
 ## Theme editor

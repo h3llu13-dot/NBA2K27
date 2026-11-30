@@ -139,6 +139,7 @@ DEFAULT_CONFIG = {
     "ocr_learn": False,        # OFF until proven; capture + Learn nudge from timing-flash OCR
     # Client-area fractions [x0, y0, x1, y1] for the timing-text ROI (center / upper-mid by default).
     "ocr_roi": [0.18, 0.20, 0.82, 0.55],
+    "macro_width": 520,        # Macro card width when Full settings is open (drag edge to change)
     # Extra hold for run / step-jump / contested: open-loop standing timing is too short for those anims.
     "motion_extra_ms": 140,    # added to cue when left stick engaged during the hold
     "contested_hold": False,   # when ON, always add motion_extra_ms (guarded standing / no stick)
@@ -180,6 +181,7 @@ def load_config():
     cfg["adaptive_learn"] = bool(cfg.get("adaptive_learn", False))
     cfg["ocr_learn"] = bool(cfg.get("ocr_learn", False))
     cfg["ocr_roi"] = _clean_ocr_roi(cfg.get("ocr_roi"))
+    cfg["macro_width"] = _clean_macro_width(cfg.get("macro_width"))
     try:
         cfg["motion_extra_ms"] = int(min(400, max(0, int(cfg.get("motion_extra_ms", 140)))))
     except (TypeError, ValueError):
@@ -191,6 +193,14 @@ def load_config():
         cfg["adaptive_learn"] = False
         cfg["ocr_learn"] = False
     return cfg
+
+
+def _clean_macro_width(raw):
+    """Card width when Full settings is open (px). Compact Macro stays 360."""
+    try:
+        return int(min(900, max(420, int(raw))))
+    except (TypeError, ValueError):
+        return 520
 
 
 def _clean_ocr_roi(raw):
@@ -2219,20 +2229,20 @@ class Panel(QWidget):
         self.dragged = False
         self._drag = None
 
-        card = QFrame(self, objectName="card")
+        self.card = QFrame(self, objectName="card")
         outer = QVBoxLayout(self)
         if self.embedded:
             # Sheet inside Macro — no second top-level chrome / shadow.
             outer.setContentsMargins(0, 8, 0, 0)
-            card.setFixedWidth(360)
+            self.card.setFixedWidth(360)
         else:
-            card.setGraphicsEffect(QGraphicsDropShadowEffect(
-                card, blurRadius=40, offset=QPoint(0, 10), color=QColor(0, 0, 0, 160)))
+            self.card.setGraphicsEffect(QGraphicsDropShadowEffect(
+                self.card, blurRadius=40, offset=QPoint(0, 10), color=QColor(0, 0, 0, 160)))
             outer.setContentsMargins(20, 14, 20, 26)
-            card.setFixedWidth(440)
-        outer.addWidget(card)
+            self.card.setFixedWidth(440)
+        outer.addWidget(self.card)
         outer.setSizeConstraint(QLayout.SetFixedSize)   # panel always hugs the visible tab
-        v = QVBoxLayout(card)
+        v = QVBoxLayout(self.card)
         v.setContentsMargins(16 if self.embedded else 20, 14 if self.embedded else 16,
                              16 if self.embedded else 20, 14 if self.embedded else 16)
         v.setSpacing(10)
@@ -2927,24 +2937,32 @@ class Panel(QWidget):
 
 
 # --------------------------------------------------------------------------- Xbox Macro (single app window)
+MACRO_COMPACT_W = 360
+MACRO_EDGE_PX = 10  # right-edge grab for resize when Full settings is open
+
+
 class XboxMacroBar(QWidget):
     """Single Macro window: release + ON/OFF + OCR; Full settings expand in-place."""
 
     def __init__(self, cfg, s, theme, panel=None):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setMouseTracking(True)
         self.cfg, self.s, self.t, self.panel = cfg, s, theme, panel
         self._drag = None
+        self._resize = None  # (origin_x, start_width) while edge-dragging
         self.full_open = False
+        self.macro_width = _clean_macro_width(cfg.get("macro_width", 520))
 
         self.card = QFrame(self, objectName="card")
+        self.card.setMouseTracking(True)
         self.card.setGraphicsEffect(QGraphicsDropShadowEffect(
             self.card, blurRadius=28, offset=QPoint(0, 8), color=QColor(0, 0, 0, 150)))
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 10, 14, 18)
         outer.addWidget(self.card)
         outer.setSizeConstraint(QLayout.SetFixedSize)
-        self.card.setFixedWidth(360)
+        self.card.setFixedWidth(MACRO_COMPACT_W)
         v = QVBoxLayout(self.card)
         v.setContentsMargins(16, 14, 16, 14)
         v.setSpacing(8)
@@ -2953,7 +2971,10 @@ class XboxMacroBar(QWidget):
         hdr.addWidget(QLabel("XBOX MACRO", objectName="title"))
         hdr.addStretch()
         self.full_btn = QPushButton("Full settings", objectName="pill", checkable=True)
-        self.full_btn.setToolTip("Expand Full settings in this window (HOME hides the whole Macro)")
+        self.full_btn.setToolTip(
+            "Expand Full settings in this window. Drag the right edge to widen; width is saved. "
+            "HOME hides the whole Macro."
+        )
         self.full_btn.toggled.connect(self.set_full_open)
         hdr.addWidget(self.full_btn)
         quit_btn = QPushButton("✕", objectName="close", clicked=QApplication.quit)
@@ -3168,7 +3189,25 @@ class XboxMacroBar(QWidget):
                 self.panel.hud.set_demo(self.panel.tab == 1)
             else:
                 self.panel.hud.set_demo(False)
+        self.apply_card_width(self.macro_width if on else MACRO_COMPACT_W, persist=False)
+        self.setCursor(Qt.ArrowCursor)
+
+    def apply_card_width(self, width, persist=False):
+        """Set Macro (+ embedded settings) card width. Persist when Full settings is open."""
+        if self.full_open:
+            width = _clean_macro_width(width)
+            self.macro_width = width
+        else:
+            width = MACRO_COMPACT_W
+        self.card.setFixedWidth(width)
+        if self.panel is not None and getattr(self.panel, "card", None) is not None:
+            # Embedded sheet fills the Macro card (no nested side gutters).
+            self.panel.card.setFixedWidth(max(320, width - 8))
+            self.panel.adjustSize()
         self.adjustSize()
+        if persist and self.full_open:
+            self.cfg["macro_width"] = self.macro_width
+            save_config(self.cfg)
 
     def open_full(self):
         self.set_full_open(True)
@@ -3178,14 +3217,45 @@ class XboxMacroBar(QWidget):
             x, y, _, _ = self.panel.game["rect"]
             self.move(x + 24, y + 120)
 
+    def _near_right_edge(self, pos):
+        """True when cursor is on the right resize grip (Full settings only)."""
+        if not self.full_open:
+            return False
+        # pos is widget-local; card sits inside outer margins.
+        card_geo = self.card.geometry()
+        return (card_geo.right() - MACRO_EDGE_PX <= pos.x() <= card_geo.right() + 4
+                and card_geo.top() <= pos.y() <= card_geo.bottom())
+
     def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and self._near_right_edge(e.position().toPoint()):
+            self._resize = (e.globalPosition().x(), self.card.width())
+            self._drag = None
+            self.setCursor(Qt.SizeHorCursor)
+            return
+        self._resize = None
         self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, e):
+        if self._resize is not None:
+            origin_x, start_w = self._resize
+            dx = int(e.globalPosition().x() - origin_x)
+            self.apply_card_width(start_w + dx, persist=False)
+            self.setCursor(Qt.SizeHorCursor)
+            return
         if self._drag is not None:
             self.move(e.globalPosition().toPoint() - self._drag)
+            return
+        if self._near_right_edge(e.position().toPoint()):
+            self.setCursor(Qt.SizeHorCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
 
     def mouseReleaseEvent(self, e):
+        if self._resize is not None:
+            self.apply_card_width(self.card.width(), persist=True)
+            self._resize = None
+            self.setCursor(Qt.ArrowCursor)
+            return
         self._drag = None
 
 
